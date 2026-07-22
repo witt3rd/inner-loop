@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 rung = { git = "https://github.com/witt3rd/rung" }
+serde = { version = "1.0.229", features = ["derive"] }
