@@ -1,0 +1,7 @@
+[package]
+name = "inner-loop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rung = { git = "https://github.com/witt3rd/rung" }
