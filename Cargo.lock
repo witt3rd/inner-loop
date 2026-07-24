@@ -481,7 +481,7 @@ dependencies = [
 name = "inner-loop"
 version = "0.1.0"
 dependencies = [
- "rung 0.1.0 (git+https://github.com/witt3rd/rung)",
+ "rung",
  "rung-std",
  "serde",
 ]
@@ -732,27 +732,9 @@ dependencies = [
 [[package]]
 name = "rung"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung?branch=feat%2Frung-std#d593538e39988033da317ab024055580a1c5eb87"
-dependencies = [
- "rung-macro 0.1.0 (git+https://github.com/witt3rd/rung?branch=feat%2Frung-std)",
-]
-
-[[package]]
-name = "rung"
-version = "0.1.0"
 source = "git+https://github.com/witt3rd/rung#751ff57abae86b1ce4ad565a97644e4ce40c2964"
 dependencies = [
- "rung-macro 0.1.0 (git+https://github.com/witt3rd/rung)",
-]
-
-[[package]]
-name = "rung-macro"
-version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung?branch=feat%2Frung-std#d593538e39988033da317ab024055580a1c5eb87"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "rung-macro",
 ]
 
 [[package]]
@@ -768,10 +750,10 @@ dependencies = [
 [[package]]
 name = "rung-std"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung?branch=feat%2Frung-std#d593538e39988033da317ab024055580a1c5eb87"
+source = "git+https://github.com/witt3rd/rung#1f5b926de6eca95f4f5e91e42417835de684dd9a"
 dependencies = [
  "reqwest",
- "rung 0.1.0 (git+https://github.com/witt3rd/rung?branch=feat%2Frung-std)",
+ "rung",
  "serde",
  "serde_json",
 ]
