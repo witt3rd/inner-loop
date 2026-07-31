@@ -338,7 +338,10 @@ pub fn driver(
                 if next.carry().state.budget_remaining == 0
                     && !next.carry().state.grace_call
                 {
-                    return Err(("BudgetExhausted after Iterate".into(), carry));
+                    return Err((
+                        "BudgetExhausted after Iterate".into(),
+                        next.carry().clone(),
+                    ));
                 }
                 token = next;
             }
