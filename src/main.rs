@@ -25,7 +25,10 @@
 //! override.
 
 use rung::ladder;
-use rung_std::{ChatMessage, ContentBlock, LlmConfig, LlmFailure, LlmRequest, ToolDefinition, DEFAULT_MAX_ATTEMPTS};
+use rung_std::{
+    ChatMessage, ContentBlock, DEFAULT_MAX_ATTEMPTS, LlmConfig, LlmFailure, LlmRequest,
+    ToolDefinition,
+};
 
 // ─── Carry data ────────────────────────────────────────────────────────────────
 
@@ -41,20 +44,30 @@ pub struct LoopState {
 
 impl LoopState {
     pub fn new(max_iterations: u32, budget: u32) -> Self {
-        Self { api_call_count: 0, max_iterations, budget_remaining: budget, grace_call: false }
+        // `grace_call` starts true (unconsumed) — it allows a single extra call
+        // after budget hits zero, then is consumed by `next_state` when the
+        // grace call is actually taken.
+        Self {
+            api_call_count: 0,
+            max_iterations,
+            budget_remaining: budget,
+            grace_call: true,
+        }
     }
 }
 
 /// Produce the loop state for the next iteration — after a successful LLM call
 /// that elected to continue. Increments the call counter, optionally decrements
-/// budget (unless this was a grace call), and consumes the grace flag.
+/// budget (unless this was a grace call), and consumes the grace flag only when
+/// the grace call was actually taken.
 fn next_state(prev: &LoopState, is_grace: bool) -> LoopState {
     let mut next = prev.clone();
     next.api_call_count += 1;
     if !is_grace {
         next.budget_remaining = next.budget_remaining.saturating_sub(1);
+    } else {
+        next.grace_call = false; // grace call consumed, one-shot exhausted
     }
-    next.grace_call = false; // grace call is always single-shot
     next
 }
 
@@ -110,8 +123,7 @@ pub struct ContentFilterInfo {
 ///
 /// `RUNG_API_KEY` is required — panics if absent. All other vars are optional.
 fn config_from_env() -> LlmConfig {
-    let api_key = std::env::var("RUNG_API_KEY")
-        .expect("RUNG_API_KEY must be set");
+    let api_key = std::env::var("RUNG_API_KEY").expect("RUNG_API_KEY must be set");
     LlmConfig {
         base_url: std::env::var("RUNG_API_URL")
             .unwrap_or_else(|_| "http://localhost:20128/v1".into()),
@@ -150,7 +162,7 @@ fn execute_tool(name: &str, input: &serde_json::Value) -> String {
     format!("stub: executed tool '{name}' — called with: {input}")
 }
 
-/// Extract the first text block from a response's content, if any.
+/// Extract concatenated text from all `ContentBlock::Text` blocks in a response.
 fn response_text(blocks: &[ContentBlock]) -> Option<String> {
     let parts: Vec<&str> = blocks
         .iter()
@@ -159,7 +171,11 @@ fn response_text(blocks: &[ContentBlock]) -> Option<String> {
             _ => None,
         })
         .collect();
-    if parts.is_empty() { None } else { Some(parts.join("\n")) }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
 }
 
 // ─── The ladder ────────────────────────────────────────────────────────────────
@@ -304,14 +320,27 @@ ladder!(InnerLoop {
                 let mut updated_messages = turn.messages.clone();
                 updated_messages.push(ChatMessage::assistant(&assistant_text));
 
-                // One tool-result message per tool_use block.
+                // TODO: preserve assistant `tool_use` blocks in the conversation
+                // history. Many tool-calling protocols require the original
+                // assistant tool_use message(s) to be re-sent alongside tool
+                // results. This needs `MessageContentBlock::ToolUse` in rung-std,
+                // which doesn't exist yet — add it, then include the blocks here.
+
+                // Batch all tool results into a single user message.
                 let mut tool_count = 0u32;
+                let mut tool_result_blocks: Vec<rung_std::MessageContentBlock> = Vec::new();
                 for block in &response.content {
                     if let ContentBlock::ToolUse { id, name, input } = block {
                         let result = execute_tool(name, input);
-                        updated_messages.push(ChatMessage::tool_result(id, &result));
+                        tool_result_blocks.push(rung_std::MessageContentBlock::ToolResult {
+                            tool_use_id: id.clone(),
+                            content: result,
+                        });
                         tool_count += 1;
                     }
+                }
+                if !tool_result_blocks.is_empty() {
+                    updated_messages.push(ChatMessage::user_with_blocks(tool_result_blocks));
                 }
                 eprintln!("[inner-loop] {call_id}: tool_use — {tool_count} tool(s), iterating");
 
@@ -366,8 +395,11 @@ fn main() {
     let model = std::env::var("RUNG_MODEL").unwrap_or_else(|_| "auto/best-fast".into());
     println!();
     println!("  model:  {model}");
-    println!("  url:    {}", std::env::var("RUNG_API_URL")
-        .unwrap_or_else(|_| "http://localhost:20128/v1 (default)".into()));
+    println!(
+        "  url:    {}",
+        std::env::var("RUNG_API_URL")
+            .unwrap_or_else(|_| "http://localhost:20128/v1 (default)".into())
+    );
 
     let user_message = std::env::args()
         .nth(1)
@@ -376,9 +408,18 @@ fn main() {
 
     // An empty tool set for a conversational turn — tools can be added by
     // populating `turn.tools` with ToolDefinition entries.
+    //
+    // The system prompt is included as the first message so rung-std's
+    // Anthropic path extracts it for the top-level `system` field.
+    let system_prompt = "You are a helpful assistant. Respond concisely.".to_string();
+    let initial_messages = vec![
+        ChatMessage::system(&system_prompt),
+        ChatMessage::user(&user_message),
+    ];
+
     let turn = Turn {
-        system_prompt: "You are a helpful assistant. Respond concisely.".into(),
-        messages: vec![ChatMessage::user(&user_message)],
+        system_prompt,
+        messages: initial_messages,
         tools: vec![],
         last_user_message: user_message,
     };
@@ -391,8 +432,8 @@ fn main() {
     let outcome = loop {
         match innerloop::step(rung) {
             // Continue arms: the next rung arrives directly as a live token.
-            Ok(innerloop::StepOutcome::Iterate(next)) |
-            Ok(innerloop::StepOutcome::GraceIterate(next)) => {
+            Ok(innerloop::StepOutcome::Iterate(next))
+            | Ok(innerloop::StepOutcome::GraceIterate(next)) => {
                 let s = &next.carry().state;
                 eprintln!(
                     "[driver] iterate — calls={}, budget={}",
@@ -410,10 +451,7 @@ fn main() {
                 );
             }
             Ok(innerloop::StepOutcome::MaxIterations(hit)) => {
-                break format!(
-                    "✗ max iterations ({})",
-                    hit.into_payload().api_calls_made
-                );
+                break format!("✗ max iterations ({})", hit.into_payload().api_calls_made);
             }
             Ok(innerloop::StepOutcome::BudgetExhausted(hit)) => {
                 break format!(
@@ -425,10 +463,7 @@ fn main() {
                 break format!("✗ content filtered — {}", info.into_payload().reason);
             }
             Ok(innerloop::StepOutcome::Interrupted(info)) => {
-                break format!(
-                    "⚡ interrupted at call {}",
-                    info.into_payload().at_api_call
-                );
+                break format!("⚡ interrupted at call {}", info.into_payload().at_api_call);
             }
 
             // Error path: infrastructure retry. Only fires for non-LLM failures.
