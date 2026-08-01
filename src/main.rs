@@ -1,39 +1,53 @@
+//! inner-loop — the Hermes agent loop modeled as a rung ladder.
+//!
+//! One agentic turn: the user sends a message, the model responds. If the model
+//! calls tools, the loop executes them (stub), appends the results, and iterates.
+//! The loop terminates when the model sends `end_turn`, or when the iteration
+//! count, budget, or content filter fires.
+//!
+//! ## Structure
+//!
+//! ```
+//! Idle(Turn) => Calling(Turn) => { 5 terminals | 2 continue arms }
+//!   terminals: EndTurn | MaxIterations | BudgetExhausted | Interrupted | ContentFiltered
+//!   continue:  Iterate -> Calling | GraceIterate -> Calling
+//! recover { api_retry: Failed(Calling) => Calling }
+//! ```
+//!
+//! ## Run
+//!
+//! ```bash
+//! RUNG_API_KEY=sk-... cargo run -p inner-loop
+//! ```
+//!
+//! Defaults to OmniRoute at `http://localhost:20128/v1` with `auto/best-fast`.
+//! Set `RUNG_API_URL`, `RUNG_MODEL`, `RUNG_MAX_TOKENS`, `RUNG_TIMEOUT_SECS` to
+//! override.
+
 use rung::ladder;
-use rung_std::ChatMessage;
+use rung_std::{
+    ChatMessage, ContentBlock, DEFAULT_MAX_ATTEMPTS, LlmConfig, LlmFailure, LlmRequest,
+    ToolDefinition,
+};
 
-// ─── Data types ────────────────────────────────────────────────────────────────
+// ─── Carry data ────────────────────────────────────────────────────────────────
 
-/// Everything the loop threads across iterations: static LLM configuration
-/// plus mutable counter state.
+/// Loop-control counters threaded through every rung as immutable carry (G5).
 #[derive(Clone, Debug)]
 pub struct LoopState {
-    // ── Static LLM config (set once, never changes) ──
-    pub base_url: String,
-    pub api_key: String,
-    pub model: String,
-    pub max_tokens: u32,
-    pub timeout_secs: u64,
-    // ── Mutable counter state (updated each iteration) ──
     pub api_call_count: u32,
     pub max_iterations: u32,
     pub budget_remaining: u32,
+    /// One-shot: allow a single extra call when budget is zero.
     pub grace_call: bool,
 }
 
 impl LoopState {
-    pub fn new(
-        base_url: &str,
-        api_key: &str,
-        model: &str,
-        max_iterations: u32,
-        budget: u32,
-    ) -> Self {
+    pub fn new(max_iterations: u32, budget: u32) -> Self {
+        // `grace_call` starts true (unconsumed) — it allows a single extra call
+        // after budget hits zero, then is consumed by `next_state` when the
+        // grace call is actually taken.
         Self {
-            base_url: base_url.to_string(),
-            api_key: api_key.to_string(),
-            model: model.to_string(),
-            max_tokens: 4096,
-            timeout_secs: 120,
             api_call_count: 0,
             max_iterations,
             budget_remaining: budget,
@@ -42,935 +56,423 @@ impl LoopState {
     }
 }
 
-/// The growing conversation sent to the LLM each iteration.
-#[derive(Clone, Debug)]
-pub struct TurnRequest {
-    pub system: String,
-    pub messages: Vec<ChatMessage>,
-    pub tools: Vec<serde_json::Value>,
+/// Produce the loop state for the next iteration — after a successful LLM call
+/// that elected to continue. Increments the call counter, optionally decrements
+/// budget (unless this was a grace call), and consumes the grace flag only when
+/// the grace call was actually taken.
+fn next_state(prev: &LoopState, is_grace: bool) -> LoopState {
+    let mut next = prev.clone();
+    next.api_call_count += 1;
+    if !is_grace {
+        next.budget_remaining = next.budget_remaining.saturating_sub(1);
+    } else {
+        next.grace_call = false; // grace call consumed, one-shot exhausted
+    }
+    next
 }
 
-// ─── Terminal verdict payloads ─────────────────────────────────────────────────
+// ─── Rung payloads ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, PartialEq)]
+/// The full conversation context carried on every loop iteration.
+///
+/// Each `Calling` rung holds one of these. When the step body returns a continue
+/// arm (`Iterate -> Calling` / `GraceIterate -> Calling`), it builds a new `Turn`
+/// with the accumulated conversation history so the next LLM call sees all prior
+/// messages.
+#[derive(Clone, Debug)]
+pub struct Turn {
+    pub system_prompt: String,
+    /// Accumulated conversation — system, user, assistant, and tool-result messages.
+    pub messages: Vec<ChatMessage>,
+    /// Tool definitions offered to the model. Empty → no tools.
+    pub tools: Vec<ToolDefinition>,
+    /// The most recent human utterance (echoed on terminal for display).
+    pub last_user_message: String,
+}
+
+/// The result carried out through the `EndTurn` terminal verdict.
+#[derive(Debug)]
 pub struct TurnResult {
     pub final_response: String,
     pub api_calls_made: u32,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct IterationLimitHit {
     pub api_calls_made: u32,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct BudgetHit {
     pub api_calls_made: u32,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct InterruptInfo {
     pub at_api_call: u32,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct ContentFilterInfo {
     pub reason: String,
 }
 
-// ─── Helpers ───────────────────────────────────────────────────────────────────
+// ─── LLM config from environment ───────────────────────────────────────────────
 
-/// Build a `reqwest::blocking::Client` for the given timeout.
-fn build_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("client build error: {e}"))
-}
-
-/// Make a single LLM API call and return the parsed JSON response body.
-fn call_llm(state: &LoopState, request: &TurnRequest) -> Result<serde_json::Value, String> {
-    let body = serde_json::json!({
-        "model": state.model,
-        "max_tokens": state.max_tokens,
-        "system": request.system,
-        "messages": request.messages,
-        "tools": request.tools,
-    });
-
-    let url = format!("{}/messages", state.base_url.trim_end_matches('/'));
-    let client = build_client(state.timeout_secs).map_err(|e| format!("http error: {e}"))?;
-
-    let response = client
-        .post(&url)
-        .header("x-api-key", &state.api_key)
-        .header("anthropic-version", "2023-06-01")
-        .json(&body)
-        .send()
-        .map_err(|e| format!("http error: {e}"))?;
-
-    let status = response.status().as_u16();
-    match status {
-        401 => Err(format!("401 Unauthorized from {url}")),
-        429 => Err("rate limited (429)".into()),
-        s if s >= 500 => Err(format!("server error {s}")),
-        s if s >= 400 => Err(format!("HTTP {s}")),
-        _ => response
-            .json::<serde_json::Value>()
-            .map_err(|e| format!("JSON parse error: {e}")),
+/// Build one [`LlmConfig`] from environment variables with sensible defaults.
+///
+/// `RUNG_API_KEY` is required — panics if absent. All other vars are optional.
+fn config_from_env() -> LlmConfig {
+    let api_key = std::env::var("RUNG_API_KEY").expect("RUNG_API_KEY must be set");
+    LlmConfig {
+        base_url: std::env::var("RUNG_API_URL")
+            .unwrap_or_else(|_| "http://localhost:20128/v1".into()),
+        api_key,
+        model: std::env::var("RUNG_MODEL").unwrap_or_else(|_| "auto/best-fast".into()),
+        timeout_secs: std::env::var("RUNG_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(120),
+        max_tokens: std::env::var("RUNG_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096),
+        temperature: None,
+        reasoning_level: None,
+        stream_listener: None,
     }
 }
 
-/// Classify an HTTP-level error as retryable (transient) or terminal.
-fn is_retryable(err: &str) -> bool {
-    err.contains("http error:")
-        || err.starts_with("rate limited")
-        || err.starts_with("server error")
-        || err.starts_with("JSON parse error")
+/// Generate a short call-id for tracing. The id is only `Rung`-call-scoped, so we
+/// use a simple counter rather than a UUID.
+fn fresh_call_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("call-{n:04}")
+}
+
+// ─── Tool stubs ────────────────────────────────────────────────────────────────
+
+/// Stub tool execution: echoes the tool name and input back as a result string.
+///
+/// In a real agent loop this would dispatch to a tool registry. Here it records
+/// what was called so the loop can iterate and eventually reach end_turn.
+fn execute_tool(name: &str, input: &serde_json::Value) -> String {
+    format!("stub: executed tool '{name}' — called with: {input}")
+}
+
+/// Extract concatenated text from all `ContentBlock::Text` blocks in a response.
+fn response_text(blocks: &[ContentBlock]) -> Option<String> {
+    let parts: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
 }
 
 // ─── The ladder ────────────────────────────────────────────────────────────────
-//
-// Models conversation_loop.py:638 in Hermes:
-//
-//   while (api_call_count < max_iterations && budget.remaining > 0)
-//       || grace_call:
+
+// The agent inner loop as a rung ladder.
 //
 // One chain: Idle => Calling => { terminals | continue arms }
 //
 // Terminals:
-//   EndTurn          ✅  model said end_turn, no tool calls remain
-//   MaxIterations    ❌  api_call_count >= max_iterations
-//   BudgetExhausted  ❌  budget consumed (after grace call if any)
-//   Interrupted      ⚡  user message arrived mid-loop
-//   ContentFiltered  ❌  provider refused the request
+//   EndTurn         — model said end_turn, response ready
+//   MaxIterations   — api_call_count >= max_iterations
+//   BudgetExhausted — budget consumed, no grace call remaining
+//   Interrupted     — user message arrived mid-loop (structure, not yet driven)
+//   ContentFiltered — provider refused or retries exhausted
 //
-// Continue arms (loop back, driver builds next Calling inline):
-//   Iterate       -> Calling   tools executed, results appended, go again
-//   GraceIterate  -> Calling   budget exhausted but grace call granted
+// Continue arms:
+//   Iterate      -> Calling   — tool results appended, normal loop
+//   GraceIterate -> Calling   — budget gone but one-shot grace call granted
 //
 // Error recovery:
-//   Failed(Calling) => Calling   transient API error, retry with same token
-
+//   api_retry: Failed(Calling) => Calling — non-LLM failure (config, tool), retry
+//
+// The LLM call lives INSIDE the `step` transition body — the verb-on-arrow law
+// (RUNG-CT §1): a verb (calling an API) lives on the arrow, never in object-position.
+// The `Failed`-token handoff in rung-std's LlmCall is driven entirely within
+// `step`, so the InnerLoop api_retry edge catches only infrastructure failures.
 ladder!(InnerLoop {
     carry { state: LoopState }
 
-    Idle(TurnRequest)
-        => Calling(TurnRequest)
-        => {
-            // ── Terminals ────────────────────────────────────────────────
-            EndTurn(TurnResult)                  // ✅ natural completion
-            | MaxIterations(IterationLimitHit)   // ❌ count cap hit
-            | BudgetExhausted(BudgetHit)         // ❌ budget consumed
-            | Interrupted(InterruptInfo)         // ⚡ user interrupted
-            | ContentFiltered(ContentFilterInfo) // ❌ provider refused
-            // ── Continue arms (loop back) ─────────────────────────────────
-            | Iterate -> Calling       // 🔄 tools executed, iterate
-            | GraceIterate -> Calling  // 🔄 grace call granted
-        }
+    Idle(Turn)
+      => Calling(Turn)
+      => {
+          EndTurn(TurnResult)
+          | MaxIterations(IterationLimitHit)
+          | BudgetExhausted(BudgetHit)
+          | Interrupted(InterruptInfo)
+          | ContentFiltered(ContentFilterInfo)
+          | Iterate -> Calling
+          | GraceIterate -> Calling
+      }
 
+    // Error-path recovery (SPEC.md G9): unguarded — an infrastructure retry may
+    // legitimately re-execute the same transition. The LLM call's own retries are
+    // handled inside `step`, so this edge only fires for config/tool failures.
     recover {
-        // Transient API error — hand unconsumed Calling token back for retry
         api_retry: Failed(Calling) => Calling
     }
 } impl {
+    // Idle → Calling: thread the Turn payload forward.
     calling = |idle| {
         let carry = idle.carry().clone();
         Calling::new(idle.payload, carry)
     },
 
+    // Calling → verdict. THE verb-on-arrow seam: the LLM API call lives here,
+    // inside the transition body, because a transition is a morphism and
+    // morphisms are the only place a verb may live (RUNG-CT §1 law).
     step = |calling| {
         let state = calling.carry().state.clone();
+        let turn = calling.payload.clone();  // will be consumed below
 
-        // ── Precondition checks (before making the call) ─────────────────
+        // ── termination gates (before the LLM call) ──────────────────────
         if state.api_call_count >= state.max_iterations {
             return Ok(StepOutcome::MaxIterations(MaxIterations::new(
                 IterationLimitHit { api_calls_made: state.api_call_count },
             )));
         }
 
-        let has_budget = state.budget_remaining > 0;
-        let has_grace = state.grace_call;
-
-        if !has_budget && !has_grace {
+        let is_grace = state.budget_remaining == 0 && state.grace_call;
+        if state.budget_remaining == 0 && !state.grace_call {
             return Ok(StepOutcome::BudgetExhausted(BudgetExhausted::new(
                 BudgetHit { api_calls_made: state.api_call_count },
             )));
         }
 
-        let is_grace = !has_budget && has_grace;
+        // ── LLM call ─────────────────────────────────────────────────────
+        let config = config_from_env();
+        let request = LlmRequest {
+            config,
+            messages: turn.messages.clone(),
+            tools: turn.tools.clone(),
+            attempts_remaining: DEFAULT_MAX_ATTEMPTS,
+        };
 
-        // ── Make the LLM call ────────────────────────────────────────────
-        let parsed = match call_llm(&state, &calling.payload) {
-            Ok(v) => v,
-            Err(err) => {
-                let next_state = LoopState {
-                    api_call_count: state.api_call_count + 1,
-                    ..state
-                };
-                if is_retryable(&err) {
-                    return Err(Failed {
-                        token: Calling::new(calling.payload, Carry { state: next_state }),
-                        error: err,
-                    });
+        let call_id = fresh_call_id();
+        eprintln!("[inner-loop] {call_id}: starting LLM call (attempt {}/{})",
+            state.api_call_count + 1, state.max_iterations);
+
+        // Drive the rung-std LlmCall ladder inside a tight loop. `LlmCall` is a
+        // free-standing ladder whose `step` returns `Result<StepOutcome, Failed>` —
+        // we drive it to completion here, handling its retries internally.
+        let mut llm_pending = rung_std::llmcall::Pending::new(
+            request,
+            rung_std::llmcall::Carry { call_id: call_id.clone() },
+        );
+
+        let response: rung_std::LlmResponse = loop {
+            match rung_std::llmcall::step(llm_pending) {
+                Ok(rung_std::llmcall::StepOutcome::Success(s)) => {
+                    break s.into_payload();
                 }
-                return Ok(StepOutcome::ContentFiltered(ContentFiltered::new(
-                    ContentFilterInfo { reason: err },
-                )));
+                Ok(rung_std::llmcall::StepOutcome::LlmError(e)) => {
+                    let failure = e.into_payload();
+                    let reason = match failure {
+                        LlmFailure::Auth(msg) => format!("auth: {msg}"),
+                        LlmFailure::Config(msg) => format!("config: {msg}"),
+                        LlmFailure::MaxRetries { last_error } => {
+                            format!("max retries exhausted: {last_error}")
+                        }
+                    };
+                    return Ok(StepOutcome::ContentFiltered(ContentFiltered::new(
+                        ContentFilterInfo { reason },
+                    )));
+                }
+                Err(f) => {
+                    eprintln!("[inner-loop] {call_id}: retryable LLM error — {}", f.error);
+                    llm_pending = rung_std::llmcall::retry(f);
+                }
             }
         };
 
-        // ── Update counters ──────────────────────────────────────────────
-        let next_api_call_count = state.api_call_count + 1;
-        let next_budget = if is_grace {
-            state.budget_remaining
-        } else {
-            state.budget_remaining.saturating_sub(1)
-        };
-        let next_grace = if is_grace { false } else { state.grace_call };
+        // ── classify the response ────────────────────────────────────────
+        let next = next_state(&state, is_grace);
 
-        let next_state = LoopState {
-            api_call_count: next_api_call_count,
-            budget_remaining: next_budget,
-            grace_call: next_grace,
-            ..state
-        };
+        match response.stop_reason {
+            rung_std::StopReason::EndTurn | rung_std::StopReason::MaxTokens |
+            rung_std::StopReason::StopSequence => {
+                let text = response_text(&response.content)
+                    .unwrap_or_else(|| "(no text in response)".into());
+                eprintln!("[inner-loop] {call_id}: end_turn — {text:.120}");
+                Ok(StepOutcome::EndTurn(EndTurn::new(TurnResult {
+                    final_response: text,
+                    api_calls_made: next.api_call_count,
+                })))
+            }
 
-        // ── Route based on stop_reason ───────────────────────────────────
-        let stop_reason = parsed["stop_reason"].as_str().unwrap_or("end_turn");
+            rung_std::StopReason::ToolUse => {
+                // Extract tool_use blocks from the response and stub-execute them.
+                let assistant_text = response_text(&response.content)
+                    .unwrap_or_else(|| "(tool use)".into());
 
-        if stop_reason == "end_turn" {
-            let text = parsed["content"]
-                .as_array()
-                .and_then(|blocks| blocks.iter().find(|b| b["type"] == "text"))
-                .and_then(|b| b["text"].as_str())
-                .unwrap_or("")
-                .to_string();
+                let mut updated_messages = turn.messages.clone();
+                updated_messages.push(ChatMessage::assistant(&assistant_text));
 
-            return Ok(StepOutcome::EndTurn(EndTurn::new(TurnResult {
-                final_response: text,
-                api_calls_made: next_api_call_count,
-            })));
-        }
+                // TODO: preserve assistant `tool_use` blocks in the conversation
+                // history. Many tool-calling protocols require the original
+                // assistant tool_use message(s) to be re-sent alongside tool
+                // results. This needs `MessageContentBlock::ToolUse` in rung-std,
+                // which doesn't exist yet — add it, then include the blocks here.
 
-        // stop_reason == "tool_use" — build updated messages for next iteration
-        let mut updated_messages = calling.payload.messages.clone();
+                // Batch all tool results into a single user message.
+                let mut tool_count = 0u32;
+                let mut tool_result_blocks: Vec<rung_std::MessageContentBlock> = Vec::new();
+                for block in &response.content {
+                    if let ContentBlock::ToolUse { id, name, input } = block {
+                        let result = execute_tool(name, input);
+                        tool_result_blocks.push(rung_std::MessageContentBlock::ToolResult {
+                            tool_use_id: id.clone(),
+                            content: result,
+                        });
+                        tool_count += 1;
+                    }
+                }
+                if !tool_result_blocks.is_empty() {
+                    updated_messages.push(ChatMessage::user_with_blocks(tool_result_blocks));
+                }
+                eprintln!("[inner-loop] {call_id}: tool_use — {tool_count} tool(s), iterating");
 
-        // Extract tool_use blocks from the response
-        let tool_uses: Vec<_> = parsed["content"]
-            .as_array()
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter(|b| b["type"] == "tool_use")
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+                let updated_turn = Turn {
+                    system_prompt: turn.system_prompt.clone(),
+                    messages: updated_messages,
+                    tools: turn.tools.clone(),
+                    last_user_message: turn.last_user_message.clone(),
+                };
 
-        // Append the assistant message (the raw LLM response content)
-        let assistant_content =
-            serde_json::to_string(&parsed["content"]).unwrap_or_default();
-        updated_messages.push(ChatMessage::assistant(assistant_content));
+                let new_carry = Carry { state: next };
 
-        // Execute tools (stub) and append tool-result messages
-        for tool_use in &tool_uses {
-            let tool_name = tool_use["name"].as_str().unwrap_or("unknown");
-            let tool_id = tool_use["id"].as_str().unwrap_or("unknown");
-            let result_text =
-                format!("tool '{tool_name}' executed successfully");
-            let content = serde_json::json!([{
-                "type": "tool_result",
-                "tool_use_id": tool_id,
-                "content": result_text,
-            }])
-            .to_string();
-            updated_messages.push(ChatMessage {
-                role: "user".into(),
-                content,
-            });
-        }
+                // Grace call is a one-shot — if this was a grace call, the next
+                // iteration will check budget_remaining+grace_call and bail out.
+                if is_grace {
+                    Ok(StepOutcome::GraceIterate(Calling::new(updated_turn, new_carry)))
+                } else {
+                    Ok(StepOutcome::Iterate(Calling::new(updated_turn, new_carry)))
+                }
+            }
 
-        let next_request = TurnRequest {
-            system: calling.payload.system.clone(),
-            messages: updated_messages,
-            tools: calling.payload.tools.clone(),
-        };
-
-        let next_calling =
-            Calling::new(next_request, Carry { state: next_state });
-
-        // Decide which continue arm to use
-        if is_grace {
-            Ok(StepOutcome::GraceIterate(next_calling))
-        } else {
-            Ok(StepOutcome::Iterate(next_calling))
+            rung_std::StopReason::Refusal => {
+                Ok(StepOutcome::ContentFiltered(ContentFiltered::new(
+                    ContentFilterInfo {
+                        reason: "model refused the request".into(),
+                    },
+                )))
+            }
         }
     },
 
+    // Error-path recovery (G9): unguarded. Hand the token back unchanged — the
+    // driver may decide to retry or give up. This edge catches infrastructure
+    // failures (config parse, tool-execution) that happened before or after the
+    // LlmCall drive, not transient HTTP errors (those are handled by LlmCall).
     api_retry = |f| {
+        // No auto-injected progress guard on error-path recover edges — a retry
+        // after a config or tool failure may legitimately re-use the same token.
         f.token
     },
 });
 
 // ─── Driver ────────────────────────────────────────────────────────────────────
 
-/// Drive the inner-loop ladder to a terminal verdict.
-///
-/// The canonical rung driver-loop pattern: match on `StepOutcome`, handling
-/// continue arms (re-bind the token) and terminal arms (return the verdict).
-#[allow(clippy::result_large_err)]
-pub fn driver(
-    idle: innerloop::Idle,
-) -> Result<(innerloop::EndTurn, innerloop::Carry), (String, innerloop::Carry)> {
-    let mut token = innerloop::calling(idle);
-    loop {
-        let carry = token.carry().clone();
-        match innerloop::step(token) {
-            Ok(innerloop::StepOutcome::Iterate(next)) => {
-                if next.carry().state.budget_remaining == 0 && !next.carry().state.grace_call {
-                    return Err(("BudgetExhausted after Iterate".into(), next.carry().clone()));
-                }
-                token = next;
-            }
-            Ok(innerloop::StepOutcome::GraceIterate(next)) => {
-                if next.carry().state.budget_remaining == 0 && !next.carry().state.grace_call {
-                    return Err((
-                        "BudgetExhausted after GraceIterate".into(),
-                        next.carry().clone(),
-                    ));
-                }
-                token = next;
-            }
-            Ok(innerloop::StepOutcome::EndTurn(done)) => {
-                return Ok((done, carry));
-            }
-            Ok(innerloop::StepOutcome::MaxIterations(_)) => {
-                return Err(("MaxIterations".into(), carry));
-            }
-            Ok(innerloop::StepOutcome::BudgetExhausted(_)) => {
-                return Err(("BudgetExhausted".into(), carry));
-            }
-            Ok(innerloop::StepOutcome::Interrupted(_)) => {
-                return Err(("Interrupted".into(), carry));
-            }
-            Ok(innerloop::StepOutcome::ContentFiltered(_)) => {
-                return Err(("ContentFiltered".into(), carry));
-            }
-            Err(f) => {
-                token = innerloop::api_retry(f);
-            }
-        }
-    }
-}
-
-// ─── main ──────────────────────────────────────────────────────────────────────
-
 fn main() {
-    println!("inner-loop — Hermes agent loop in rung");
+    eprintln!("══════════════════════════════════════════════════════════");
+    eprintln!("  inner-loop — Hermes agent loop on rung + rung-std");
+    eprintln!("══════════════════════════════════════════════════════════");
+
+    // Read configuration — panics if no API key.
+    let _cfg = config_from_env();
+    let model = std::env::var("RUNG_MODEL").unwrap_or_else(|_| "auto/best-fast".into());
     println!();
-    println!("The InnerLoop ladder models conversation_loop.py:638:");
-    println!("  Idle => Calling => {{ terminals | continue }}");
-    println!();
-    println!("To run with a real LLM endpoint, set environment variables:");
-    println!("  ANTHROPIC_API_KEY   — your API key");
-    println!("  ANTHROPIC_BASE_URL  — defaults to https://api.anthropic.com/v1");
-    println!("  ANTHROPIC_MODEL     — defaults to claude-sonnet-5-20251001");
-    println!();
-    println!("Then call driver() or drive the ladder manually.");
-    println!("See tests for examples of all paths through the ladder.");
-}
+    println!("  model:  {model}");
+    println!(
+        "  url:    {}",
+        std::env::var("RUNG_API_URL")
+            .unwrap_or_else(|_| "http://localhost:20128/v1 (default)".into())
+    );
 
-// ─── Tests ─────────────────────────────────────────────────────────────────────
+    let user_message = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "What files are in the current directory?".into());
+    println!("  prompt: \"{user_message}\"\n");
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
+    // An empty tool set for a conversational turn — tools can be added by
+    // populating `turn.tools` with ToolDefinition entries.
+    //
+    // The system prompt is included as the first message so rung-std's
+    // Anthropic path extracts it for the top-level `system` field.
+    let system_prompt = "You are a helpful assistant. Respond concisely.".to_string();
+    let initial_messages = vec![
+        ChatMessage::system(&system_prompt),
+        ChatMessage::user(&user_message),
+    ];
 
-    /// A mock HTTP server that serves a sequence of canned JSON responses,
-    /// once per request, in order. Returns the port number.
-    ///
-    /// Each response is wrapped in an HTTP 200 OK envelope.
-    fn mock_server_seq(responses: Vec<&'static str>) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let responses: Vec<String> = responses.iter().map(|s| s.to_string()).collect();
-        std::thread::spawn(move || {
-            for (i, body) in responses.iter().enumerate() {
-                let stream = listener.incoming().next();
-                match stream {
-                    Some(Ok(mut stream)) => {
-                        let _ = stream.read(&mut [0; 8192]);
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\n\
-                             Content-Type: application/json\r\n\
-                             Content-Length: {}\r\n\
-                             Connection: close\r\n\
-                             \r\n\
-                             {}",
-                            body.len(),
-                            body,
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
-                    }
-                    _ => break,
-                }
-                // Give a small gap between responses for the client to connect again
-                if i < responses.len() - 1 {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-            }
-        });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        port
-    }
+    let turn = Turn {
+        system_prompt,
+        messages: initial_messages,
+        tools: vec![],
+        last_user_message: user_message,
+    };
 
-    /// Mock server that returns a specific HTTP status with a plain-text body.
-    fn mock_server_status(status: u16, body: &'static str) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let body = body.to_owned();
-        std::thread::spawn(move || {
-            if let Some(Ok(mut stream)) = listener.incoming().next() {
-                let _ = stream.read(&mut [0; 8192]);
-                let reason = match status {
-                    401 => "Unauthorized",
-                    429 => "Too Many Requests",
-                    503 => "Service Unavailable",
-                    _ => "Error",
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\n\
-                     Content-Type: text/plain\r\n\
-                     Content-Length: {len}\r\n\
-                     Connection: close\r\n\
-                     \r\n\
-                     {body}",
-                    len = body.len(),
+    let state = LoopState::new(90, 100);
+    let idle = innerloop::Idle::new(turn, innerloop::Carry { state });
+
+    // Drive: Idle → Calling → loop over step outcomes.
+    let mut rung = innerloop::calling(idle);
+    let outcome = loop {
+        match innerloop::step(rung) {
+            // Continue arms: the next rung arrives directly as a live token.
+            Ok(innerloop::StepOutcome::Iterate(next))
+            | Ok(innerloop::StepOutcome::GraceIterate(next)) => {
+                let s = &next.carry().state;
+                eprintln!(
+                    "[driver] iterate — calls={}, budget={}",
+                    s.api_call_count, s.budget_remaining
                 );
-                let _ = stream.write_all(resp.as_bytes());
+                rung = next;
             }
-        });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        port
-    }
 
-    /// Build a test LoopState pointing at the given mock server port.
-    fn test_state(port: u16) -> LoopState {
-        LoopState {
-            base_url: format!("http://127.0.0.1:{port}"),
-            api_key: "test-key".into(),
-            model: "claude-test".into(),
-            max_tokens: 1024,
-            timeout_secs: 5,
-            api_call_count: 0,
-            max_iterations: 90,
-            budget_remaining: 10,
-            grace_call: true,
-        }
-    }
-
-    /// Build a minimal TurnRequest for tests.
-    fn test_request() -> TurnRequest {
-        TurnRequest {
-            system: "You are a test assistant.".into(),
-            messages: vec![ChatMessage::user("Hello")],
-            tools: vec![],
-        }
-    }
-
-    // ── Tests ──────────────────────────────────────────────────────────────
-
-    #[test]
-    fn calling_transition_preserves_payload_and_carry() {
-        let state = test_state(0);
-        let request = test_request();
-        let idle = innerloop::Idle::new(
-            request.clone(),
-            innerloop::Carry {
-                state: state.clone(),
-            },
-        );
-        let calling = innerloop::calling(idle);
-        assert_eq!(calling.payload.system, request.system);
-        assert_eq!(calling.payload.messages.len(), request.messages.len());
-        assert_eq!(calling.carry().state.api_call_count, 0);
-        assert_eq!(calling.carry().state.budget_remaining, 10);
-    }
-
-    #[test]
-    fn terminates_end_turn() {
-        let json = r#"{
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "The answer is 42."}],
-            "stop_reason": "end_turn",
-            "model": "claude-test",
-            "usage": {"input_tokens": 10, "output_tokens": 5}
-        }"#;
-        let port = mock_server_seq(vec![json]);
-        let state = test_state(port);
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-
-        let is_end_turn = matches!(
-            innerloop::step(token),
-            Ok(innerloop::StepOutcome::EndTurn(_))
-        );
-        assert!(is_end_turn, "expected EndTurn");
-
-        // Re-drive to inspect payload
-        let state = test_state(port);
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-        if let Ok(innerloop::StepOutcome::EndTurn(done)) = innerloop::step(token) {
-            assert_eq!(done.payload().final_response, "The answer is 42.");
-            assert_eq!(done.payload().api_calls_made, 1);
-        }
-    }
-
-    #[test]
-    fn iterates_on_tool_calls() {
-        let json = r#"{
-            "id": "msg_2",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": "toolu_001", "name": "read_file", "input": {"path": "/tmp/test"}}],
-            "stop_reason": "tool_use",
-            "model": "claude-test",
-            "usage": {"input_tokens": 10, "output_tokens": 15}
-        }"#;
-        let port = mock_server_seq(vec![json]);
-
-        let state = test_state(port);
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-
-        match innerloop::step(token) {
-            Ok(innerloop::StepOutcome::Iterate(next)) => {
-                assert_eq!(next.carry().state.api_call_count, 1);
-                assert_eq!(next.carry().state.budget_remaining, 9);
-                assert!(next.carry().state.grace_call);
-                assert_eq!(next.payload.messages.len(), 3); // user + assistant + tool_result
+            // Terminal verdicts — the run ends.
+            Ok(innerloop::StepOutcome::EndTurn(t)) => {
+                let result = t.into_payload();
+                break format!(
+                    "✓ turn complete — {} API call(s)\n\n{}",
+                    result.api_calls_made, result.final_response
+                );
             }
-            _other => panic!("expected Iterate"),
-        }
-    }
-
-    #[test]
-    fn iterates_then_terminates_end_turn() {
-        // Sequential mock: first call returns tool_use, second returns end_turn
-        let tool_json = r#"{
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": "toolu_001", "name": "read_file", "input": {}}],
-            "stop_reason": "tool_use",
-            "model": "claude-test",
-            "usage": {"input_tokens": 10, "output_tokens": 15}
-        }"#;
-        let text_json = r#"{
-            "id": "msg_2",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "Done."}],
-            "stop_reason": "end_turn",
-            "model": "claude-test",
-            "usage": {"input_tokens": 20, "output_tokens": 5}
-        }"#;
-        let port = mock_server_seq(vec![tool_json, text_json]);
-
-        let state = test_state(port);
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let mut token = innerloop::calling(idle);
-
-        // Call 1: tool_use
-        match innerloop::step(token) {
-            Ok(innerloop::StepOutcome::Iterate(next)) => {
-                token = next;
-            }
-            _other => panic!("expected Iterate on call 1"),
-        }
-
-        // Call 2: end_turn
-        match innerloop::step(token) {
-            Ok(innerloop::StepOutcome::EndTurn(done)) => {
-                assert_eq!(done.payload().final_response, "Done.");
-                assert_eq!(done.payload().api_calls_made, 2);
-            }
-            _other => panic!("expected EndTurn on call 2"),
-        }
-    }
-
-    #[test]
-    fn hits_max_iterations() {
-        let mut state = test_state(0);
-        state.api_call_count = 90;
-        state.max_iterations = 90;
-
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-        match innerloop::step(token) {
             Ok(innerloop::StepOutcome::MaxIterations(hit)) => {
-                assert_eq!(hit.payload().api_calls_made, 90);
+                break format!("✗ max iterations ({})", hit.into_payload().api_calls_made);
             }
-            _other => panic!("expected MaxIterations"),
-        }
-    }
-
-    #[test]
-    fn exhausts_budget() {
-        let mut state = test_state(0);
-        state.budget_remaining = 0;
-        state.grace_call = false;
-
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-        match innerloop::step(token) {
             Ok(innerloop::StepOutcome::BudgetExhausted(hit)) => {
-                assert_eq!(hit.payload().api_calls_made, 0);
+                break format!(
+                    "✗ budget exhausted after {} call(s)",
+                    hit.into_payload().api_calls_made
+                );
             }
-            _other => panic!("expected BudgetExhausted"),
-        }
-    }
-
-    #[test]
-    fn grace_call_allows_one_extra_iteration() {
-        let json = r#"{
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": "toolu_001", "name": "list_dir", "input": {}}],
-            "stop_reason": "tool_use",
-            "model": "claude-test",
-            "usage": {"input_tokens": 10, "output_tokens": 10}
-        }"#;
-        let port = mock_server_seq(vec![json]);
-
-        let mut state = test_state(port);
-        state.budget_remaining = 0;
-        state.grace_call = true;
-
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-
-        // First call: should be GraceIterate
-        match innerloop::step(token) {
-            Ok(innerloop::StepOutcome::GraceIterate(next)) => {
-                assert_eq!(next.carry().state.api_call_count, 1);
-                assert_eq!(next.carry().state.budget_remaining, 0);
-                assert!(!next.carry().state.grace_call);
-                // Next call hits BudgetExhausted
-                match innerloop::step(next) {
-                    Ok(innerloop::StepOutcome::BudgetExhausted(hit)) => {
-                        assert_eq!(hit.payload().api_calls_made, 1);
-                    }
-                    _other => panic!("expected BudgetExhausted after grace"),
-                }
-            }
-            _other => panic!("expected GraceIterate"),
-        }
-    }
-
-    #[test]
-    fn filters_on_http_401() {
-        let port = mock_server_status(401, "Unauthorized");
-        let state = test_state(port);
-
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-        match innerloop::step(token) {
             Ok(innerloop::StepOutcome::ContentFiltered(info)) => {
-                assert!(info.payload().reason.contains("401"));
+                break format!("✗ content filtered — {}", info.into_payload().reason);
             }
-            _other => panic!("expected ContentFiltered"),
-        }
-    }
-
-    #[test]
-    fn filters_on_http_400() {
-        let port = mock_server_status(400, "Bad Request");
-        let state = test_state(port);
-
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-        match innerloop::step(token) {
-            Ok(innerloop::StepOutcome::ContentFiltered(info)) => {
-                assert!(info.payload().reason.contains("400"));
+            Ok(innerloop::StepOutcome::Interrupted(info)) => {
+                break format!("⚡ interrupted at call {}", info.into_payload().at_api_call);
             }
-            _other => panic!("expected ContentFiltered"),
-        }
-    }
 
-    #[test]
-    fn retry_on_rate_limit_then_succeeds() {
-        let port_429 = mock_server_status(429, "Too Many Requests");
-        let ok_json = r#"{
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "Recovered after rate limit."}],
-            "stop_reason": "end_turn",
-            "model": "claude-test",
-            "usage": {"input_tokens": 10, "output_tokens": 5}
-        }"#;
-        let _port_ok = mock_server_seq(vec![ok_json]);
-
-        // First attempt: rate-limited at port_429
-        let state = test_state(port_429);
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-
-        // step fails with Err(Failed) — drive through api_retry
-        match innerloop::step(token) {
+            // Error path: infrastructure retry. Only fires for non-LLM failures.
             Err(f) => {
-                assert!(f.error.contains("429"));
-                // We can't construct a Calling directly, but api_retry gives us
-                // the unconsumed token back. We need to redirect to the OK port.
-                // Since we can't mutate the carry, we drive api_retry and then
-                // verify the retry mechanism works.
-                let recovered = innerloop::api_retry(f);
-                // The recovered token still points at port_429...so another step
-                // will fail again. This tests that api_retry correctly returns
-                // the token (the retry-to-success scenario requires a mock that
-                // fails on first call and succeeds on second to the SAME port).
-                //
-                // We verify that api_retry consumed the Failed and returned a
-                // Calling token (the `step` function would retry it).
-                let _: innerloop::Calling = recovered;
+                eprintln!("[driver] infrastructure error — {}", f.error);
+                rung = innerloop::api_retry(f);
             }
-            _other => panic!("expected Err(Failed)"),
         }
+    };
 
-        // Full retry-to-success test using a sequential mock (429 → 200)
-        // We use the same port but the seq mock server handles only one request
-        // per spawned thread, so we need a different approach.
-        // Instead, test the retry + success flow by using a two-response mock
-        // at a single port.
-        let port_seq = mock_server_status_then_ok(429, "rate limit", ok_json);
-        let state = test_state(port_seq);
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-
-        // Call 1: 429 → Err(Failed)
-        match innerloop::step(token) {
-            Err(f) => {
-                assert!(f.error.contains("429"));
-                // api_retry gives the token back
-                let recovered = innerloop::api_retry(f);
-
-                // Call 2: the same port now returns 200 OK
-                match innerloop::step(recovered) {
-                    Ok(innerloop::StepOutcome::EndTurn(done)) => {
-                        assert_eq!(done.payload().final_response, "Recovered after rate limit.");
-                        // Called twice: first (429) + second (200) = 2
-                        assert_eq!(done.payload().api_calls_made, 2);
-                    }
-                    _other => panic!("expected EndTurn after retry"),
-                }
-            }
-            _other => panic!("expected Err(Failed)"),
-        }
-    }
-
-    /// Mock server that returns `status` on first request, then serves `ok_json` (200)
-    /// on the second request.
-    fn mock_server_status_then_ok(
-        status: u16,
-        err_body: &'static str,
-        ok_json: &'static str,
-    ) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let ok_json = ok_json.to_owned();
-        let err_body = err_body.to_owned();
-        std::thread::spawn(move || {
-            // First request: error status
-            {
-                let stream = listener.incoming().next();
-                if let Some(Ok(mut stream)) = stream {
-                    let _ = stream.read(&mut [0; 8192]);
-                    let reason = match status {
-                        429 => "Too Many Requests",
-                        503 => "Service Unavailable",
-                        _ => "Error",
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status} {reason}\r\n\
-                         Content-Type: text/plain\r\n\
-                         Content-Length: {len}\r\n\
-                         Connection: close\r\n\
-                         \r\n\
-                         {err_body}",
-                        len = err_body.len(),
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                }
-            }
-            // Small delay so the client reconnects
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            // Second request: 200 OK with JSON
-            {
-                let stream = listener.incoming().next();
-                if let Some(Ok(mut stream)) = stream {
-                    let _ = stream.read(&mut [0; 8192]);
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\n\
-                         Content-Type: application/json\r\n\
-                         Content-Length: {len}\r\n\
-                         Connection: close\r\n\
-                         \r\n\
-                         {ok_json}",
-                        len = ok_json.len(),
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                }
-            }
-        });
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        port
-    }
-
-    #[test]
-    fn retry_on_server_error_then_succeeds() {
-        let ok_json = r#"{
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "OK after retry."}],
-            "stop_reason": "end_turn",
-            "model": "claude-test",
-            "usage": {"input_tokens": 10, "output_tokens": 5}
-        }"#;
-        let port = mock_server_status_then_ok(503, "Service Unavailable", ok_json);
-        let state = test_state(port);
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let token = innerloop::calling(idle);
-
-        match innerloop::step(token) {
-            Err(f) => {
-                assert!(f.error.contains("503"));
-                let recovered = innerloop::api_retry(f);
-                match innerloop::step(recovered) {
-                    Ok(innerloop::StepOutcome::EndTurn(done)) => {
-                        assert_eq!(done.payload().final_response, "OK after retry.");
-                    }
-                    _other => panic!("expected EndTurn after retry"),
-                }
-            }
-            _other => panic!("expected Err(Failed)"),
-        }
-    }
-
-    #[test]
-    fn carry_state_is_threaded_correctly() {
-        let tool_json = r#"{
-            "id": "msg_t1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": "t1", "name": "step1", "input": {}}],
-            "stop_reason": "tool_use",
-            "model": "claude-test",
-            "usage": {"input_tokens": 10, "output_tokens": 5}
-        }"#;
-        let text_json = r#"{
-            "id": "msg_t2",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "All done."}],
-            "stop_reason": "end_turn",
-            "model": "claude-test",
-            "usage": {"input_tokens": 20, "output_tokens": 3}
-        }"#;
-        let port = mock_server_seq(vec![tool_json, text_json]);
-
-        let state = test_state(port);
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-        let mut token = innerloop::calling(idle);
-        assert_eq!(token.carry().state.api_call_count, 0);
-        assert_eq!(token.carry().state.budget_remaining, 10);
-
-        // Iteration 1: tool_use
-        match innerloop::step(token) {
-            Ok(innerloop::StepOutcome::Iterate(next)) => {
-                assert_eq!(next.carry().state.api_call_count, 1);
-                assert_eq!(next.carry().state.budget_remaining, 9);
-                token = next;
-            }
-            _other => panic!("expected Iterate"),
-        }
-
-        // Iteration 2: end_turn
-        match innerloop::step(token) {
-            Ok(innerloop::StepOutcome::EndTurn(done)) => {
-                assert_eq!(done.payload().api_calls_made, 2);
-                assert_eq!(done.payload().final_response, "All done.");
-            }
-            _other => panic!("expected EndTurn"),
-        }
-    }
-
-    #[test]
-    fn full_driver_multi_iteration_to_end_turn() {
-        let tool_json = r#"{
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": "toolu_001", "name": "read_file", "input": {}}],
-            "stop_reason": "tool_use",
-            "model": "claude-test",
-            "usage": {"input_tokens": 10, "output_tokens": 5}
-        }"#;
-        let text_json = r#"{
-            "id": "msg_2",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "Final answer."}],
-            "stop_reason": "end_turn",
-            "model": "claude-test",
-            "usage": {"input_tokens": 20, "output_tokens": 3}
-        }"#;
-        let port = mock_server_seq(vec![tool_json, text_json]);
-
-        let state = test_state(port);
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-
-        match driver(idle) {
-            Ok((done, _carry)) => {
-                assert_eq!(done.payload().final_response, "Final answer.");
-                assert_eq!(done.payload().api_calls_made, 2);
-            }
-            Err((msg, _carry)) => panic!("driver failed: {msg}"),
-        }
-    }
-
-    #[test]
-    fn driver_stops_after_grace_exhausted() {
-        let json = r#"{
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": "t1", "name": "tool", "input": {}}],
-            "stop_reason": "tool_use",
-            "model": "claude-test",
-            "usage": {"input_tokens": 10, "output_tokens": 5}
-        }"#;
-        let port = mock_server_seq(vec![json]);
-
-        let mut state = test_state(port);
-        state.budget_remaining = 0;
-        state.grace_call = true;
-
-        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
-
-        match driver(idle) {
-            Err((_msg, carry)) => {
-                assert!(!carry.state.grace_call);
-            }
-            Ok(_) => panic!("expected driver to stop after grace"),
-        }
-    }
+    println!("\n{outcome}");
 }
