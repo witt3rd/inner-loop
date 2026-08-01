@@ -89,10 +89,7 @@ fn build_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> 
 }
 
 /// Make a single LLM API call and return the parsed JSON response body.
-fn call_llm(
-    state: &LoopState,
-    request: &TurnRequest,
-) -> Result<serde_json::Value, String> {
+fn call_llm(state: &LoopState, request: &TurnRequest) -> Result<serde_json::Value, String> {
     let body = serde_json::json!({
         "model": state.model,
         "max_tokens": state.max_tokens,
@@ -102,8 +99,7 @@ fn call_llm(
     });
 
     let url = format!("{}/messages", state.base_url.trim_end_matches('/'));
-    let client =
-        build_client(state.timeout_secs).map_err(|e| format!("http error: {e}"))?;
+    let client = build_client(state.timeout_secs).map_err(|e| format!("http error: {e}"))?;
 
     let response = client
         .post(&url)
@@ -326,29 +322,19 @@ ladder!(InnerLoop {
 #[allow(clippy::result_large_err)]
 pub fn driver(
     idle: innerloop::Idle,
-) -> Result<
-    (innerloop::EndTurn, innerloop::Carry),
-    (String, innerloop::Carry),
-> {
+) -> Result<(innerloop::EndTurn, innerloop::Carry), (String, innerloop::Carry)> {
     let mut token = innerloop::calling(idle);
     loop {
         let carry = token.carry().clone();
         match innerloop::step(token) {
             Ok(innerloop::StepOutcome::Iterate(next)) => {
-                if next.carry().state.budget_remaining == 0
-                    && !next.carry().state.grace_call
-                {
-                    return Err((
-                        "BudgetExhausted after Iterate".into(),
-                        next.carry().clone(),
-                    ));
+                if next.carry().state.budget_remaining == 0 && !next.carry().state.grace_call {
+                    return Err(("BudgetExhausted after Iterate".into(), next.carry().clone()));
                 }
                 token = next;
             }
             Ok(innerloop::StepOutcome::GraceIterate(next)) => {
-                if next.carry().state.budget_remaining == 0
-                    && !next.carry().state.grace_call
-                {
+                if next.carry().state.budget_remaining == 0 && !next.carry().state.grace_call {
                     return Err((
                         "BudgetExhausted after GraceIterate".into(),
                         next.carry().clone(),
@@ -527,8 +513,7 @@ mod tests {
         }"#;
         let port = mock_server_seq(vec![json]);
         let state = test_state(port);
-        let idle =
-            innerloop::Idle::new(test_request(), innerloop::Carry { state });
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
 
         let is_end_turn = matches!(
@@ -539,8 +524,7 @@ mod tests {
 
         // Re-drive to inspect payload
         let state = test_state(port);
-        let idle =
-            innerloop::Idle::new(test_request(), innerloop::Carry { state });
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
         if let Ok(innerloop::StepOutcome::EndTurn(done)) = innerloop::step(token) {
             assert_eq!(done.payload().final_response, "The answer is 42.");
@@ -562,8 +546,7 @@ mod tests {
         let port = mock_server_seq(vec![json]);
 
         let state = test_state(port);
-        let idle =
-            innerloop::Idle::new(test_request(), innerloop::Carry { state });
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
 
         match innerloop::step(token) {
@@ -601,8 +584,7 @@ mod tests {
         let port = mock_server_seq(vec![tool_json, text_json]);
 
         let state = test_state(port);
-        let idle =
-            innerloop::Idle::new(test_request(), innerloop::Carry { state });
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let mut token = innerloop::calling(idle);
 
         // Call 1: tool_use
@@ -629,10 +611,7 @@ mod tests {
         state.api_call_count = 90;
         state.max_iterations = 90;
 
-        let idle = innerloop::Idle::new(
-            test_request(),
-            innerloop::Carry { state },
-        );
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
         match innerloop::step(token) {
             Ok(innerloop::StepOutcome::MaxIterations(hit)) => {
@@ -648,10 +627,7 @@ mod tests {
         state.budget_remaining = 0;
         state.grace_call = false;
 
-        let idle = innerloop::Idle::new(
-            test_request(),
-            innerloop::Carry { state },
-        );
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
         match innerloop::step(token) {
             Ok(innerloop::StepOutcome::BudgetExhausted(hit)) => {
@@ -678,10 +654,7 @@ mod tests {
         state.budget_remaining = 0;
         state.grace_call = true;
 
-        let idle = innerloop::Idle::new(
-            test_request(),
-            innerloop::Carry { state },
-        );
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
 
         // First call: should be GraceIterate
@@ -707,10 +680,7 @@ mod tests {
         let port = mock_server_status(401, "Unauthorized");
         let state = test_state(port);
 
-        let idle = innerloop::Idle::new(
-            test_request(),
-            innerloop::Carry { state },
-        );
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
         match innerloop::step(token) {
             Ok(innerloop::StepOutcome::ContentFiltered(info)) => {
@@ -725,10 +695,7 @@ mod tests {
         let port = mock_server_status(400, "Bad Request");
         let state = test_state(port);
 
-        let idle = innerloop::Idle::new(
-            test_request(),
-            innerloop::Carry { state },
-        );
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
         match innerloop::step(token) {
             Ok(innerloop::StepOutcome::ContentFiltered(info)) => {
@@ -754,10 +721,7 @@ mod tests {
 
         // First attempt: rate-limited at port_429
         let state = test_state(port_429);
-        let idle = innerloop::Idle::new(
-            test_request(),
-            innerloop::Carry { state },
-        );
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
 
         // step fails with Err(Failed) — drive through api_retry
@@ -788,10 +752,7 @@ mod tests {
         // at a single port.
         let port_seq = mock_server_status_then_ok(429, "rate limit", ok_json);
         let state = test_state(port_seq);
-        let idle = innerloop::Idle::new(
-            test_request(),
-            innerloop::Carry { state },
-        );
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
 
         // Call 1: 429 → Err(Failed)
@@ -804,10 +765,7 @@ mod tests {
                 // Call 2: the same port now returns 200 OK
                 match innerloop::step(recovered) {
                     Ok(innerloop::StepOutcome::EndTurn(done)) => {
-                        assert_eq!(
-                            done.payload().final_response,
-                            "Recovered after rate limit."
-                        );
+                        assert_eq!(done.payload().final_response, "Recovered after rate limit.");
                         // Called twice: first (429) + second (200) = 2
                         assert_eq!(done.payload().api_calls_made, 2);
                     }
@@ -889,8 +847,7 @@ mod tests {
         }"#;
         let port = mock_server_status_then_ok(503, "Service Unavailable", ok_json);
         let state = test_state(port);
-        let idle =
-            innerloop::Idle::new(test_request(), innerloop::Carry { state });
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let token = innerloop::calling(idle);
 
         match innerloop::step(token) {
@@ -931,8 +888,7 @@ mod tests {
         let port = mock_server_seq(vec![tool_json, text_json]);
 
         let state = test_state(port);
-        let idle =
-            innerloop::Idle::new(test_request(), innerloop::Carry { state });
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
         let mut token = innerloop::calling(idle);
         assert_eq!(token.carry().state.api_call_count, 0);
         assert_eq!(token.carry().state.budget_remaining, 10);
@@ -980,8 +936,7 @@ mod tests {
         let port = mock_server_seq(vec![tool_json, text_json]);
 
         let state = test_state(port);
-        let idle =
-            innerloop::Idle::new(test_request(), innerloop::Carry { state });
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
 
         match driver(idle) {
             Ok((done, _carry)) => {
@@ -1009,10 +964,7 @@ mod tests {
         state.budget_remaining = 0;
         state.grace_call = true;
 
-        let idle = innerloop::Idle::new(
-            test_request(),
-            innerloop::Carry { state },
-        );
+        let idle = innerloop::Idle::new(test_request(), innerloop::Carry { state });
 
         match driver(idle) {
             Err((_msg, carry)) => {
