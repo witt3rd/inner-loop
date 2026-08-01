@@ -484,6 +484,7 @@ dependencies = [
  "rung",
  "rung-std",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -732,7 +733,6 @@ dependencies = [
 [[package]]
 name = "rung"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung#b7b1c25d7d3c01bb9422b1a00b00679bb86be4a7"
 dependencies = [
  "rung-macro",
 ]
@@ -740,7 +740,6 @@ dependencies = [
 [[package]]
 name = "rung-macro"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung#b7b1c25d7d3c01bb9422b1a00b00679bb86be4a7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -750,7 +749,6 @@ dependencies = [
 [[package]]
 name = "rung-std"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung#b7b1c25d7d3c01bb9422b1a00b00679bb86be4a7"
 dependencies = [
  "reqwest",
  "rung",
