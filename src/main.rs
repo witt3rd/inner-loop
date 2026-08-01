@@ -27,8 +27,32 @@
 use rung::ladder;
 use rung_std::{
     ChatMessage, ContentBlock, DEFAULT_MAX_ATTEMPTS, LlmConfig, LlmFailure, LlmRequest,
-    ToolDefinition,
+    MessageContentBlock, ToolDefinition,
 };
+use std::sync::{Arc, OnceLock};
+
+mod stream;
+mod tools;
+
+use stream::CliStreamer;
+use tools::ToolRegistry;
+
+// ─── Tool registry (global, set once at startup) ──────────────────────────────
+
+static REGISTRY: OnceLock<Arc<ToolRegistry>> = OnceLock::new();
+
+fn registry() -> &'static Arc<ToolRegistry> {
+    REGISTRY
+        .get()
+        .expect("tool registry not initialized — call set_registry() at startup")
+}
+
+pub fn set_registry(r: ToolRegistry) {
+    REGISTRY
+        .set(Arc::new(r))
+        .map_err(|_| "registry already set")
+        .expect("registry already initialized");
+}
 
 // ─── Carry data ────────────────────────────────────────────────────────────────
 
@@ -122,8 +146,13 @@ pub struct ContentFilterInfo {
 /// Build one [`LlmConfig`] from environment variables with sensible defaults.
 ///
 /// `RUNG_API_KEY` is required — panics if absent. All other vars are optional.
-fn config_from_env() -> LlmConfig {
+///
+/// `call_id` is used by the streaming listener for per-request tracing.
+/// Streaming is always enabled; set `RUNG_NO_STREAM=1` to disable for
+/// non-TTY scenarios.
+fn config_from_env(call_id: String) -> LlmConfig {
     let api_key = std::env::var("RUNG_API_KEY").expect("RUNG_API_KEY must be set");
+    let no_stream = std::env::var("RUNG_NO_STREAM").is_ok();
     LlmConfig {
         base_url: std::env::var("RUNG_API_URL")
             .unwrap_or_else(|_| "http://localhost:20128/v1".into()),
@@ -139,7 +168,11 @@ fn config_from_env() -> LlmConfig {
             .unwrap_or(4096),
         temperature: None,
         reasoning_level: None,
-        stream_listener: None,
+        stream_listener: if no_stream {
+            None
+        } else {
+            Some(Arc::new(CliStreamer::new(call_id)))
+        },
     }
 }
 
@@ -152,15 +185,7 @@ fn fresh_call_id() -> String {
     format!("call-{n:04}")
 }
 
-// ─── Tool stubs ────────────────────────────────────────────────────────────────
-
-/// Stub tool execution: echoes the tool name and input back as a result string.
-///
-/// In a real agent loop this would dispatch to a tool registry. Here it records
-/// what was called so the loop can iterate and eventually reach end_turn.
-fn execute_tool(name: &str, input: &serde_json::Value) -> String {
-    format!("stub: executed tool '{name}' — called with: {input}")
-}
+// (tool execution lives in `tools.rs` — dispatched via `registry().execute()`)
 
 /// Extract concatenated text from all `ContentBlock::Text` blocks in a response.
 fn response_text(blocks: &[ContentBlock]) -> Option<String> {
@@ -252,17 +277,17 @@ ladder!(InnerLoop {
         }
 
         // ── LLM call ─────────────────────────────────────────────────────
-        let config = config_from_env();
+        let call_id = fresh_call_id();
+        eprintln!("[inner-loop] {call_id}: starting LLM call (attempt {}/{})",
+            state.api_call_count + 1, state.max_iterations);
+
+        let config = config_from_env(call_id.clone());
         let request = LlmRequest {
             config,
             messages: turn.messages.clone(),
             tools: turn.tools.clone(),
             attempts_remaining: DEFAULT_MAX_ATTEMPTS,
         };
-
-        let call_id = fresh_call_id();
-        eprintln!("[inner-loop] {call_id}: starting LLM call (attempt {}/{})",
-            state.api_call_count + 1, state.max_iterations);
 
         // Drive the rung-std LlmCall ladder inside a tight loop. `LlmCall` is a
         // free-standing ladder whose `step` returns `Result<StepOutcome, Failed>` —
@@ -313,34 +338,53 @@ ladder!(InnerLoop {
             }
 
             rung_std::StopReason::ToolUse => {
-                // Extract tool_use blocks from the response and stub-execute them.
-                let assistant_text = response_text(&response.content)
-                    .unwrap_or_else(|| "(tool use)".into());
-
-                let mut updated_messages = turn.messages.clone();
-                updated_messages.push(ChatMessage::assistant(&assistant_text));
-
-                // TODO: preserve assistant `tool_use` blocks in the conversation
-                // history. Many tool-calling protocols require the original
-                // assistant tool_use message(s) to be re-sent alongside tool
-                // results. This needs `MessageContentBlock::ToolUse` in rung-std,
-                // which doesn't exist yet — add it, then include the blocks here.
-
-                // Batch all tool results into a single user message.
+                // Build the assistant message preserving ALL content blocks —
+                // text AND tool_use — so the conversation history carries the
+                // full assistant turn. The next LLM call then sees both the
+                // tool_use blocks and the tool_result blocks that answer them.
+                let mut assistant_blocks: Vec<MessageContentBlock> = Vec::new();
                 let mut tool_count = 0u32;
-                let mut tool_result_blocks: Vec<rung_std::MessageContentBlock> = Vec::new();
+                let mut tool_result_blocks: Vec<MessageContentBlock> = Vec::new();
+
                 for block in &response.content {
-                    if let ContentBlock::ToolUse { id, name, input } = block {
-                        let result = execute_tool(name, input);
-                        tool_result_blocks.push(rung_std::MessageContentBlock::ToolResult {
-                            tool_use_id: id.clone(),
-                            content: result,
-                        });
-                        tool_count += 1;
+                    match block {
+                        ContentBlock::Text { text } => {
+                            assistant_blocks.push(MessageContentBlock::Text {
+                                text: text.clone(),
+                            });
+                        }
+                        ContentBlock::ToolUse { id, name, input } => {
+                            eprintln!("[inner-loop] {call_id}: executing tool '{name}'");
+                            assistant_blocks.push(MessageContentBlock::ToolUse {
+                                id: id.clone(),
+                                name: name.clone(),
+                                input: input.clone(),
+                            });
+                            let result = registry().execute(name, input)
+                                .unwrap_or_else(|e| format!("error: {e}"));
+                            eprintln!("[inner-loop] {call_id}:   -> {:.120}", result);
+                            tool_result_blocks.push(MessageContentBlock::ToolResult {
+                                tool_use_id: id.clone(),
+                                content: result,
+                            });
+                            tool_count += 1;
+                        }
+                        ContentBlock::Thinking { .. } => {
+                            // Thinking is internal — not re-submitted.
+                        }
                     }
                 }
+
+                let mut updated_messages = turn.messages.clone();
+                // Assistant message: text + tool_use blocks (if any).
+                if !assistant_blocks.is_empty() {
+                    updated_messages
+                        .push(ChatMessage::user_with_blocks(assistant_blocks));
+                }
+                // Tool results: one user message with all results.
                 if !tool_result_blocks.is_empty() {
-                    updated_messages.push(ChatMessage::user_with_blocks(tool_result_blocks));
+                    updated_messages
+                        .push(ChatMessage::user_with_blocks(tool_result_blocks));
                 }
                 eprintln!("[inner-loop] {call_id}: tool_use — {tool_count} tool(s), iterating");
 
@@ -390,28 +434,36 @@ fn main() {
     eprintln!("  inner-loop — Hermes agent loop on rung + rung-std");
     eprintln!("══════════════════════════════════════════════════════════");
 
+    // Initialize the tool registry before anything else — tools must be
+    // available when the step body executes tool_use blocks.
+    let registry = tools::default_registry();
+    let tool_defs = registry.definitions();
+    set_registry(registry);
+
     // Read configuration — panics if no API key.
-    let _cfg = config_from_env();
     let model = std::env::var("RUNG_MODEL").unwrap_or_else(|_| "auto/best-fast".into());
+    let streaming = std::env::var("RUNG_NO_STREAM").is_err();
     println!();
-    println!("  model:  {model}");
+    println!("  model:     {model}");
     println!(
-        "  url:    {}",
+        "  url:       {}",
         std::env::var("RUNG_API_URL")
             .unwrap_or_else(|_| "http://localhost:20128/v1 (default)".into())
     );
+    println!("  streaming: {streaming}");
+    println!("  tools:     {}", tool_defs.len());
 
     let user_message = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "What files are in the current directory?".into());
-    println!("  prompt: \"{user_message}\"\n");
+    println!("  prompt:    \"{user_message}\"\n");
 
-    // An empty tool set for a conversational turn — tools can be added by
-    // populating `turn.tools` with ToolDefinition entries.
-    //
     // The system prompt is included as the first message so rung-std's
     // Anthropic path extracts it for the top-level `system` field.
-    let system_prompt = "You are a helpful assistant. Respond concisely.".to_string();
+    let system_prompt = "You are a helpful assistant. You have access to file system \
+        tools (read_file, write_file, list_files, grep) and a shell. \
+        Use them to help the user. Respond concisely."
+        .to_string();
     let initial_messages = vec![
         ChatMessage::system(&system_prompt),
         ChatMessage::user(&user_message),
@@ -420,7 +472,7 @@ fn main() {
     let turn = Turn {
         system_prompt,
         messages: initial_messages,
-        tools: vec![],
+        tools: tool_defs,
         last_user_message: user_message,
     };
 
