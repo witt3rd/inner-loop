@@ -481,9 +481,11 @@ dependencies = [
 name = "inner-loop"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
  "rung",
  "rung-std",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
