@@ -73,6 +73,9 @@ impl rung_std::StreamListener for CliStreamer {
     fn on_event(&self, event: StreamEvent) {
         match event {
             StreamEvent::MessageStart { model, id } => {
+                // Clear any leftover tool-input accumulators from a previous
+                // message so stale JSON doesn't bleed into new blocks.
+                self.tool_inputs.lock().unwrap().clear();
                 eprintln!("\x1b[2m── stream start  {model}  {id}\x1b[0m");
             }
 

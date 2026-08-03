@@ -379,7 +379,7 @@ ladder!(InnerLoop {
                 // Assistant message: text + tool_use blocks (if any).
                 if !assistant_blocks.is_empty() {
                     updated_messages
-                        .push(ChatMessage::user_with_blocks(assistant_blocks));
+                        .push(ChatMessage::assistant_with_blocks(assistant_blocks));
                 }
                 // Tool results: one user message with all results.
                 if !tool_result_blocks.is_empty() {

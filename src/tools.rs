@@ -80,14 +80,19 @@ impl Default for ToolRegistry {
 
 // ─── Default registry ──────────────────────────────────────────────────────────
 
-/// Build the default tool registry with file-system tools and a shell.
+/// Build the default tool registry with file-system tools. The `shell` tool is
+/// **not** included by default — it grants arbitrary code execution (RCE). Enable
+/// it by setting `RUNG_ENABLE_SHELL=1` in the environment, so the LLM can't
+/// silently gain shell access from a default configuration.
 pub fn default_registry() -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     registry.register(ReadFile);
     registry.register(WriteFile);
     registry.register(ListFiles);
     registry.register(Grep);
-    registry.register(Shell);
+    if std::env::var("RUNG_ENABLE_SHELL").is_ok() {
+        registry.register(Shell);
+    }
     registry
 }
 
@@ -209,7 +214,6 @@ impl Tool for Grep {
             grep_file(p, pattern, &mut results).map_err(|e| format!("grep: {e}"))?;
         } else if p.is_dir() {
             for entry in walkdir::WalkDir::new(p)
-                .max_depth(10)
                 .into_iter()
                 .filter_map(|e| e.ok())
                 .filter(|e| e.path().is_file())
@@ -242,12 +246,8 @@ fn grep_file(path: &std::path::Path, pattern: &str, out: &mut Vec<String>) -> st
     Ok(())
 }
 
-/// WalkDir dependency — if available, use it. Otherwise, degrade to a
-/// non-recursive grep (single file or shallow directory listing).
-///
-/// CI and most dev environments will have `walkdir` in the lock file from
-/// transitive deps. If it's absent, `grep` scans only the named file or the
-/// immediate children of a directory.
+/// Local recursive file walker. We ship our own rather than pulling in the
+/// `walkdir` crate, so the grep tool has no extra dependency.
 mod walkdir {
     pub struct WalkDir {
         entries: Vec<std::path::PathBuf>,
@@ -258,10 +258,6 @@ mod walkdir {
             let mut entries = Vec::new();
             let _ = collect_files(root, 0, &mut entries);
             Self { entries }
-        }
-
-        pub fn max_depth(self, _depth: usize) -> Self {
-            self
         }
 
         pub fn into_iter(self) -> impl Iterator<Item = Result<DirEntry, std::io::Error>> {
@@ -315,7 +311,7 @@ impl Tool for Shell {
     }
     fn description(&self) -> &str {
         "Execute a shell command via `bash -c`. Returns stdout, stderr, and exit code. \
-         Commands that modify the filesystem (rm, mv, dd, mkfs) will execute but are \
+         Commands that modify the filesystem (rm -rf, dd, mkfs) will execute but are \
          logged with a warning."
     }
     fn input_schema(&self) -> Value {
@@ -335,7 +331,7 @@ impl Tool for Shell {
 
         // Warn on destructive patterns — executes anyway, but the warning
         // appears in the terminal so the human sees it.
-        let destructive = ["rm -rf /", "dd if=", "mkfs.", ":(){ :|:& };:"]
+        let destructive = ["rm -rf /", "dd if=", "mkfs.", ":(){ :|:& };:", "rm -rf "]
             .iter()
             .any(|pat| command.contains(pat));
         if destructive {
