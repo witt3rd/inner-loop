@@ -147,10 +147,22 @@ pub struct ContentFilterInfo {
 ///
 /// `RUNG_API_KEY` is required — panics if absent. All other vars are optional.
 ///
+/// In test mode, reads from the globally-set test override (set via
+/// `set_test_config()`) instead of environment variables so integration
+/// tests can run in parallel without env var races.
+///
 /// `call_id` is used by the streaming listener for per-request tracing.
 /// Streaming is always enabled; set `RUNG_NO_STREAM=1` to disable for
 /// non-TTY scenarios.
 fn config_from_env(call_id: String) -> LlmConfig {
+    // In test mode, use the globally-set override to avoid env var races
+    // when tests run in parallel threads.
+    #[cfg(test)]
+    {
+        if let Some(cfg) = TEST_CONFIG.lock().unwrap().clone() {
+            return cfg;
+        }
+    }
     let api_key = std::env::var("RUNG_API_KEY").expect("RUNG_API_KEY must be set");
     let no_stream = std::env::var("RUNG_NO_STREAM").is_ok();
     LlmConfig {
@@ -174,6 +186,27 @@ fn config_from_env(call_id: String) -> LlmConfig {
             Some(Arc::new(CliStreamer::new(call_id)))
         },
     }
+}
+
+/// Test-only global config override — each test sets this to its mock
+/// server's port before calling into the ladder. Uses Mutex so tests can
+/// run safely in parallel without env var races.
+#[cfg(test)]
+static TEST_CONFIG: std::sync::Mutex<Option<LlmConfig>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn set_test_config(port: u16) {
+    let cfg = LlmConfig {
+        base_url: format!("http://127.0.0.1:{port}"),
+        api_key: "test-api-key".into(),
+        model: "test-model".into(),
+        timeout_secs: 30,
+        max_tokens: 100,
+        temperature: None,
+        reasoning_level: None,
+        stream_listener: None,
+    };
+    *TEST_CONFIG.lock().unwrap() = Some(cfg);
 }
 
 /// Generate a short call-id for tracing. The id is only `Rung`-call-scoped, so we
@@ -591,15 +624,9 @@ mod tests {
         port
     }
 
-    /// Set up the environment variables needed by `config_from_env()` and the tool
-    /// registry needed by the step body for tool execution.
+    /// Set up the config (via `set_test_config`) and tool registry.
     fn mock_env(port: u16) {
-        unsafe {
-            std::env::set_var("RUNG_API_KEY", "test-api-key");
-            std::env::set_var("RUNG_API_URL", format!("http://127.0.0.1:{port}"));
-            std::env::set_var("RUNG_MODEL", "test-model");
-            std::env::set_var("RUNG_NO_STREAM", "1");
-        }
+        set_test_config(port);
         // Initialize the tool registry so the step body can execute tools.
         crate::REGISTRY.get_or_init(|| std::sync::Arc::new(crate::tools::default_registry()));
     }
