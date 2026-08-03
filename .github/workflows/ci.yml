@@ -22,4 +22,4 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: test
-        run: cargo test --locked -- --test-threads=1
+        run: cargo test --locked
