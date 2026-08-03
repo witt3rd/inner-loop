@@ -591,6 +591,239 @@ mod tests {
         port
     }
 
+    /// Set up the environment variables needed by `config_from_env()` and the tool
+    /// registry needed by the step body for tool execution.
+    fn mock_env(port: u16) {
+        unsafe {
+            std::env::set_var("RUNG_API_KEY", "test-api-key");
+            std::env::set_var("RUNG_API_URL", format!("http://127.0.0.1:{port}"));
+            std::env::set_var("RUNG_MODEL", "test-model");
+            std::env::set_var("RUNG_NO_STREAM", "1");
+        }
+        // Initialize the tool registry so the step body can execute tools.
+        crate::REGISTRY.get_or_init(|| std::sync::Arc::new(crate::tools::default_registry()));
+    }
+
+    /// Build a test `Turn` for integration tests.
+    fn test_turn() -> Turn {
+        Turn {
+            system_prompt: "You are a helpful assistant.".into(),
+            messages: vec![ChatMessage::user("Hello")],
+            tools: vec![],
+            last_user_message: "Hello".into(),
+        }
+    }
+
+    /// OpenAI-format JSON for a simple text response.
+    fn ok_json_end_turn(text: &str) -> String {
+        serde_json::to_string(&serde_json::json!({
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 1677652288,
+            "model": "gpt-3.5-turbo-0613",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        }))
+        .unwrap()
+    }
+
+    /// OpenAI-format JSON for a tool_use response.
+    fn ok_json_tool_use(tool_name: &str, tool_id: &str, args: serde_json::Value) -> String {
+        serde_json::to_string(&serde_json::json!({
+            "id": "chatcmpl-tool",
+            "object": "chat.completion",
+            "created": 1677652288,
+            "model": "gpt-3.5-turbo-0613",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "I'll use a tool.",
+                    "tool_calls": [{
+                        "id": tool_id,
+                        "type": "function",
+                        "function": {
+                            "name": tool_name,
+                            "arguments": args.to_string()
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+        }))
+        .unwrap()
+    }
+
+    // ─── Agentic loop integration tests ──────────────────────────────────────
+
+    #[test]
+    fn driver_single_turn_end_turn() {
+        let json = ok_json_end_turn("Hello from the model");
+        let port = mock_server_ok(&json);
+        mock_env(port);
+
+        let state = LoopState::new(10, 5);
+        let turn = test_turn();
+        let idle = innerloop::Idle::new(turn, innerloop::Carry { state });
+        let token = innerloop::calling(idle);
+
+        match innerloop::step(token) {
+            Ok(innerloop::StepOutcome::EndTurn(done)) => {
+                assert_eq!(done.payload().final_response, "Hello from the model");
+                assert_eq!(done.payload().api_calls_made, 1);
+            }
+            _other => panic!("expected EndTurn, got something else"),
+        }
+    }
+
+    #[test]
+    fn driver_tool_use_iterates_and_updates_counters() {
+        let tool_json = ok_json_tool_use(
+            "read_file",
+            "toolu_001",
+            serde_json::json!({"path": "Cargo.toml"}),
+        );
+        let port = mock_server_ok(&tool_json);
+        mock_env(port);
+
+        let state = LoopState::new(10, 5);
+        let turn = test_turn();
+        let idle = innerloop::Idle::new(turn, innerloop::Carry { state });
+        let token = innerloop::calling(idle);
+
+        match innerloop::step(token) {
+            Ok(innerloop::StepOutcome::Iterate(next)) => {
+                assert_eq!(next.carry().state.api_call_count, 1);
+                assert_eq!(next.carry().state.budget_remaining, 4);
+                // Tool tools are empty in test_turn, so no tool execution happens.
+                // The step body still sees tool_use stop_reason and iterates.
+            }
+            _other => panic!("expected Iterate, got something else"),
+        }
+    }
+
+    #[test]
+    fn driver_conversation_history_grows_on_tool_use() {
+        let tool_json =
+            ok_json_tool_use("list_files", "toolu_list", serde_json::json!({"path": "."}));
+        let port = mock_server_ok(&tool_json);
+        mock_env(port);
+
+        let state = LoopState::new(10, 5);
+        let messages = vec![ChatMessage::user("List files please")];
+        let turn = Turn {
+            system_prompt: "You are a helpful assistant.".into(),
+            messages: messages.clone(),
+            tools: vec![],
+            last_user_message: "List files please".into(),
+        };
+
+        let idle = innerloop::Idle::new(turn, innerloop::Carry { state });
+        let token = innerloop::calling(idle);
+
+        match innerloop::step(token) {
+            Ok(innerloop::StepOutcome::Iterate(next)) => {
+                // The conversation history should have the original user message
+                // plus the assistant message (tool_use blocks) and tool result.
+                // Even with empty tools (no actual execution), the step body
+                // appends assistant_blocks as assistant_with_blocks.
+                let msg_count = next.payload.messages.len();
+                assert!(
+                    msg_count > messages.len(),
+                    "conversation history should grow: {msg_count} > {}",
+                    messages.len()
+                );
+            }
+            _other => panic!("expected Iterate, got something else"),
+        }
+    }
+
+    #[test]
+    fn driver_hits_max_iterations() {
+        let tool_json = ok_json_tool_use("read_file", "t1", serde_json::json!({"path": "/tmp/x"}));
+        // Serve the same tool_use response infinitely — the loop will hit the limit
+        let port = mock_server_ok(&tool_json);
+        mock_env(port);
+
+        let mut state = LoopState::new(3, 100); // max 3 iterations
+        state.api_call_count = 2; // already used 2 calls
+        let turn = test_turn();
+        let idle = innerloop::Idle::new(turn, innerloop::Carry { state });
+        let token = innerloop::calling(idle);
+
+        match innerloop::step(token) {
+            Ok(innerloop::StepOutcome::Iterate(next)) => {
+                assert_eq!(next.carry().state.api_call_count, 3); // 3rd call done
+                // Next call should fail because 3 >= 3
+                match innerloop::step(next) {
+                    Ok(innerloop::StepOutcome::MaxIterations(hit)) => {
+                        assert_eq!(hit.payload().api_calls_made, 3);
+                    }
+                    _other => panic!("expected MaxIterations, got something else"),
+                }
+            }
+            _other => panic!("expected Iterate, got something else"),
+        }
+    }
+
+    #[test]
+    fn driver_budget_exhausted_after_grace() {
+        let tool_json = ok_json_tool_use("list_files", "tl", serde_json::json!({"path": "."}));
+        let port = mock_server_ok(&tool_json);
+        mock_env(port);
+
+        // Budget 0, grace true → one more call allowed
+        let mut state = LoopState::new(90, 0);
+        state.grace_call = true;
+        let turn = test_turn();
+        let idle = innerloop::Idle::new(turn, innerloop::Carry { state });
+        let token = innerloop::calling(idle);
+
+        // Grace call: should succeed and iterate
+        match innerloop::step(token) {
+            Ok(innerloop::StepOutcome::GraceIterate(next)) => {
+                // Grace consumed, budget still 0
+                assert_eq!(next.carry().state.api_call_count, 1);
+                assert_eq!(next.carry().state.budget_remaining, 0);
+                assert!(!next.carry().state.grace_call);
+
+                // Next call should hit BudgetExhausted (no grace, no budget)
+                match innerloop::step(next) {
+                    Ok(innerloop::StepOutcome::BudgetExhausted(hit)) => {
+                        assert_eq!(hit.payload().api_calls_made, 1);
+                    }
+                    _other => panic!("expected BudgetExhausted, got something else"),
+                }
+            }
+            _other => panic!("expected GraceIterate, got something else"),
+        }
+    }
+
+    #[test]
+    fn driver_budget_exhausted_no_grace() {
+        let port = mock_server_ok(&ok_json_end_turn("ignored"));
+        mock_env(port);
+
+        // budget_remaining=0, grace_call=false → immediate BudgetExhausted
+        let mut state = LoopState::new(90, 0);
+        state.grace_call = false;
+        let turn = test_turn();
+        let idle = innerloop::Idle::new(turn, innerloop::Carry { state });
+        let token = innerloop::calling(idle);
+
+        match innerloop::step(token) {
+            Ok(innerloop::StepOutcome::BudgetExhausted(hit)) => {
+                assert_eq!(hit.payload().api_calls_made, 0);
+            }
+            _other => panic!("expected BudgetExhausted, got something else"),
+        }
+    }
+
     /// Build a test `LlmConfig` pointing to a mock server.
     /// Uses `127.0.0.1` so raw_call routes to the OpenAI provider path.
     fn test_config(port: u16) -> LlmConfig {
