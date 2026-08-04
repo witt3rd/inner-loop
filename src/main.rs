@@ -1,4 +1,4 @@
-//! inner-loop — the Hermes agent loop modeled as a rung ladder.
+//! inner-loop — an agent loop modeled as a rung ladder.
 //!
 //! One agentic turn: the user sends a message, the model responds. If the model
 //! calls tools, the loop executes them (stub), appends the results, and iterates.
@@ -162,11 +162,15 @@ fn config_from_env(call_id: String) -> LlmConfig {
     // when tests run in parallel threads.
     #[cfg(test)]
     {
-        if let Some(cfg) = TEST_CONFIG.lock().unwrap().clone() {
+        if let Some(cfg) = TEST_CONFIG.with(|tc| tc.borrow().clone()) {
             return cfg;
         }
     }
-    let api_key = std::env::var("RUNG_API_KEY").expect("RUNG_API_KEY must be set");
+    // API key: env var → config file → Doppler → fail
+    let api_key = std::env::var("RUNG_API_KEY")
+        .ok()
+        .or_else(|| config::load_config().and_then(|c| c.openrouter_api_key))
+        .expect("RUNG_API_KEY must be set, or an openrouter_api_key present in config");
     let no_stream = std::env::var("RUNG_NO_STREAM").is_ok();
     // Model resolution order: env var → orq config file → default
     let model = std::env::var("RUNG_MODEL")
@@ -196,11 +200,13 @@ fn config_from_env(call_id: String) -> LlmConfig {
     }
 }
 
-/// Test-only global config override — each test sets this to its mock
-/// server's port before calling into the ladder. Uses Mutex so tests can
-/// run safely in parallel without env var races.
+// Test-only thread-local config override — each test sets this to its mock
+// server's port before calling into the ladder. Thread-local so tests running
+// in parallel don't clobber each other's config.
 #[cfg(test)]
-static TEST_CONFIG: std::sync::Mutex<Option<LlmConfig>> = std::sync::Mutex::new(None);
+thread_local! {
+    static TEST_CONFIG: std::cell::RefCell<Option<LlmConfig>> = const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 fn set_test_config(port: u16) {
@@ -214,7 +220,7 @@ fn set_test_config(port: u16) {
         reasoning_level: None,
         stream_listener: None,
     };
-    *TEST_CONFIG.lock().unwrap() = Some(cfg);
+    TEST_CONFIG.with(|tc| *tc.borrow_mut() = Some(cfg));
 }
 
 /// Generate a short call-id for tracing. The id is only `Rung`-call-scoped, so we
@@ -518,7 +524,7 @@ fn main() {
 
         cli::Command::Run { prompt } => {
             eprintln!("══════════════════════════════════════════════════════════");
-            eprintln!("  inner-loop — Hermes agent loop on rung + rung-std");
+            eprintln!("  inner-loop — agent loop on rung + rung-std");
             eprintln!("══════════════════════════════════════════════════════════");
 
             // Initialize the tool registry before anything else — tools must be
@@ -641,20 +647,26 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let json = json.to_string();
         thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf);
-            let body = json.as_bytes();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: application/json\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\
-                 \r\n{}",
-                body.len(),
-                json
-            );
-            let _ = sock.write_all(resp.as_bytes());
+            for _ in 0..20 {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf);
+                        let body = json.as_bytes();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\n\
+                             Content-Type: application/json\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\
+                             \r\n{}",
+                            body.len(),
+                            json
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    }
+                    Err(_) => break,
+                }
+            }
         });
         port
     }
@@ -665,20 +677,26 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let body = body.to_string();
         thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf);
-            let resp = format!(
-                "HTTP/1.1 {} OK\r\n\
-                 Content-Type: application/json\r\n\
-                 Content-Length: {}\r\n\
-                 Connection: close\r\n\
-                 \r\n{}",
-                status,
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(resp.as_bytes());
+            for _ in 0..20 {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let _ = sock.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 {} OK\r\n\
+                             Content-Type: application/json\r\n\
+                             Content-Length: {}\r\n\
+                             Connection: close\r\n\
+                             \r\n{}",
+                            status,
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes());
+                    }
+                    Err(_) => break,
+                }
+            }
         });
         port
     }
