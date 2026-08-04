@@ -1064,7 +1064,7 @@ dependencies = [
 [[package]]
 name = "rung"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung?rev=41652f8#41652f89b1a2da860324f4424c2e8ebe444584aa"
+source = "git+https://github.com/witt3rd/rung?rev=c4b93a8#c4b93a89b9dbbd7ffdf7b8dc1750762c22aebb1a"
 dependencies = [
  "rung-macro",
 ]
@@ -1072,7 +1072,7 @@ dependencies = [
 [[package]]
 name = "rung-macro"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung?rev=41652f8#41652f89b1a2da860324f4424c2e8ebe444584aa"
+source = "git+https://github.com/witt3rd/rung?rev=c4b93a8#c4b93a89b9dbbd7ffdf7b8dc1750762c22aebb1a"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1082,7 +1082,7 @@ dependencies = [
 [[package]]
 name = "rung-std"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung?rev=41652f8#41652f89b1a2da860324f4424c2e8ebe444584aa"
+source = "git+https://github.com/witt3rd/rung?rev=c4b93a8#c4b93a89b9dbbd7ffdf7b8dc1750762c22aebb1a"
 dependencies = [
  "reqwest",
  "rung",
