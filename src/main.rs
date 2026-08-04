@@ -31,9 +31,12 @@ use rung_std::{
 };
 use std::sync::{Arc, OnceLock};
 
+mod cli;
+mod config;
 mod stream;
 mod tools;
 
+use clap::Parser;
 use stream::CliStreamer;
 use tools::ToolRegistry;
 
@@ -165,11 +168,16 @@ fn config_from_env(call_id: String) -> LlmConfig {
     }
     let api_key = std::env::var("RUNG_API_KEY").expect("RUNG_API_KEY must be set");
     let no_stream = std::env::var("RUNG_NO_STREAM").is_ok();
+    // Model resolution order: env var → orq config file → default
+    let model = std::env::var("RUNG_MODEL")
+        .ok()
+        .or_else(|| config::load_config().map(|c| c.model.id))
+        .unwrap_or_else(|| "auto/best-fast".into());
     LlmConfig {
         base_url: std::env::var("RUNG_API_URL")
             .unwrap_or_else(|_| "http://localhost:20128/v1".into()),
         api_key,
-        model: std::env::var("RUNG_MODEL").unwrap_or_else(|_| "auto/best-fast".into()),
+        model,
         timeout_secs: std::env::var("RUNG_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -463,103 +471,154 @@ ladder!(InnerLoop {
 // ─── Driver ────────────────────────────────────────────────────────────────────
 
 fn main() {
-    eprintln!("══════════════════════════════════════════════════════════");
-    eprintln!("  inner-loop — Hermes agent loop on rung + rung-std");
-    eprintln!("══════════════════════════════════════════════════════════");
+    let cli = cli::Cli::parse();
 
-    // Initialize the tool registry before anything else — tools must be
-    // available when the step body executes tool_use blocks.
-    let registry = tools::default_registry();
-    let tool_defs = registry.definitions();
-    set_registry(registry);
-
-    // Read configuration — panics if no API key.
-    let model = std::env::var("RUNG_MODEL").unwrap_or_else(|_| "auto/best-fast".into());
-    let streaming = std::env::var("RUNG_NO_STREAM").is_err();
-    println!();
-    println!("  model:     {model}");
-    println!(
-        "  url:       {}",
-        std::env::var("RUNG_API_URL")
-            .unwrap_or_else(|_| "http://localhost:20128/v1 (default)".into())
-    );
-    println!("  streaming: {streaming}");
-    println!("  tools:     {}", tool_defs.len());
-
-    let user_message = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "What files are in the current directory?".into());
-    println!("  prompt:    \"{user_message}\"\n");
-
-    // The system prompt is included as the first message so rung-std's
-    // Anthropic path extracts it for the top-level `system` field.
-    let system_prompt = "You are a helpful assistant. You have access to file system \
-        tools (read_file, write_file, list_files, grep) and a shell. \
-        Use them to help the user. Respond concisely."
-        .to_string();
-    let initial_messages = vec![
-        ChatMessage::system(&system_prompt),
-        ChatMessage::user(&user_message),
-    ];
-
-    let turn = Turn {
-        system_prompt,
-        messages: initial_messages,
-        tools: tool_defs,
-        last_user_message: user_message,
-    };
-
-    let state = LoopState::new(90, 100);
-    let idle = innerloop::Idle::new(turn, innerloop::Carry { state });
-
-    // Drive: Idle → Calling → loop over step outcomes.
-    let mut rung = innerloop::calling(idle);
-    let outcome = loop {
-        match innerloop::step(rung) {
-            // Continue arms: the next rung arrives directly as a live token.
-            Ok(innerloop::StepOutcome::Iterate(next))
-            | Ok(innerloop::StepOutcome::GraceIterate(next)) => {
-                let s = &next.carry().state;
-                eprintln!(
-                    "[driver] iterate — calls={}, budget={}",
-                    s.api_call_count, s.budget_remaining
-                );
-                rung = next;
-            }
-
-            // Terminal verdicts — the run ends.
-            Ok(innerloop::StepOutcome::EndTurn(t)) => {
-                let result = t.into_payload();
-                break format!(
-                    "✓ turn complete — {} API call(s)\n\n{}",
-                    result.api_calls_made, result.final_response
-                );
-            }
-            Ok(innerloop::StepOutcome::MaxIterations(hit)) => {
-                break format!("✗ max iterations ({})", hit.into_payload().api_calls_made);
-            }
-            Ok(innerloop::StepOutcome::BudgetExhausted(hit)) => {
-                break format!(
-                    "✗ budget exhausted after {} call(s)",
-                    hit.into_payload().api_calls_made
-                );
-            }
-            Ok(innerloop::StepOutcome::ContentFiltered(info)) => {
-                break format!("✗ content filtered — {}", info.into_payload().reason);
-            }
-            Ok(innerloop::StepOutcome::Interrupted(info)) => {
-                break format!("⚡ interrupted at call {}", info.into_payload().at_api_call);
-            }
-
-            // Error path: infrastructure retry. Only fires for non-LLM failures.
-            Err(f) => {
-                eprintln!("[driver] infrastructure error — {}", f.error);
-                rung = innerloop::api_retry(f);
+    match cli.command.unwrap_or(cli::Command::Run { prompt: None }) {
+        cli::Command::Resolve {
+            min_context,
+            min_reasoning,
+            requires_tools,
+            requires_vision,
+            requires_structured,
+            max_price,
+            provider,
+            prefer_free,
+        } => {
+            let reqs = orq::resolve::RequirementsSpec {
+                min_context,
+                min_reasoning,
+                requires_tools,
+                requires_vision,
+                requires_structured,
+                max_price_per_million: max_price,
+                provider,
+                prefer_free,
+            };
+            match config::resolve_and_save(reqs) {
+                Ok(selection) => {
+                    let cfg_path = config::config_path();
+                    println!(
+                        "Resolved: {} ({} prompt $/M, {} ctx, free={})",
+                        selection.id,
+                        selection.prompt_price_per_million.unwrap_or(-1.0),
+                        selection
+                            .context_length
+                            .map(|c| c.to_string())
+                            .unwrap_or_else(|| "?".into()),
+                        selection.is_free
+                    );
+                    println!("Saved to {}", cfg_path.display());
+                }
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
             }
         }
-    };
 
-    println!("\n{outcome}");
+        cli::Command::Run { prompt } => {
+            eprintln!("══════════════════════════════════════════════════════════");
+            eprintln!("  inner-loop — Hermes agent loop on rung + rung-std");
+            eprintln!("══════════════════════════════════════════════════════════");
+
+            // Initialize the tool registry before anything else — tools must be
+            // available when the step body executes tool_use blocks.
+            let registry = tools::default_registry();
+            let tool_defs = registry.definitions();
+            set_registry(registry);
+
+            // Determine model: env var or config file or default.
+            let model = std::env::var("RUNG_MODEL")
+                .ok()
+                .or_else(|| config::load_config().map(|c| c.model.id))
+                .unwrap_or_else(|| "auto/best-fast".into());
+            let streaming = std::env::var("RUNG_NO_STREAM").is_err();
+            println!();
+            println!("  model:     {model}");
+            println!(
+                "  url:       {}",
+                std::env::var("RUNG_API_URL")
+                    .unwrap_or_else(|_| "http://localhost:20128/v1 (default)".into())
+            );
+            println!("  streaming: {streaming}");
+            println!("  tools:     {}", tool_defs.len());
+
+            let user_message =
+                prompt.unwrap_or_else(|| "What files are in the current directory?".into());
+            println!("  prompt:    \"{user_message}\"\n");
+
+            let system_prompt = "You are a helpful assistant. You have access to file system \
+                tools (read_file, write_file, list_files, grep) and a shell. \
+                Use them to help the user. Respond concisely."
+                .to_string();
+            let initial_messages = vec![
+                ChatMessage::system(&system_prompt),
+                ChatMessage::user(&user_message),
+            ];
+
+            let turn = Turn {
+                system_prompt,
+                messages: initial_messages,
+                tools: tool_defs,
+                last_user_message: user_message,
+            };
+
+            let state = LoopState::new(90, 100);
+            let idle = innerloop::Idle::new(turn, innerloop::Carry { state });
+
+            // Drive: Idle → Calling → loop over step outcomes.
+            let mut rung = innerloop::calling(idle);
+            let outcome = loop {
+                match innerloop::step(rung) {
+                    // Continue arms: the next rung arrives directly as a live token.
+                    Ok(innerloop::StepOutcome::Iterate(next))
+                    | Ok(innerloop::StepOutcome::GraceIterate(next)) => {
+                        let s = &next.carry().state;
+                        eprintln!(
+                            "[driver] iterate — calls={}, budget={}",
+                            s.api_call_count, s.budget_remaining
+                        );
+                        rung = next;
+                    }
+
+                    // Terminal verdicts — the run ends.
+                    Ok(innerloop::StepOutcome::EndTurn(t)) => {
+                        let result = t.into_payload();
+                        break format!(
+                            "✓ turn complete — {} API call(s)\n\n{}",
+                            result.api_calls_made, result.final_response
+                        );
+                    }
+                    Ok(innerloop::StepOutcome::MaxIterations(hit)) => {
+                        break format!("✗ max iterations ({})", hit.into_payload().api_calls_made);
+                    }
+                    Ok(innerloop::StepOutcome::BudgetExhausted(hit)) => {
+                        break format!(
+                            "✗ budget exhausted after {} call(s)",
+                            hit.into_payload().api_calls_made
+                        );
+                    }
+                    Ok(innerloop::StepOutcome::ContentFiltered(info)) => {
+                        break format!("✗ content filtered — {}", info.into_payload().reason);
+                    }
+                    Ok(innerloop::StepOutcome::Interrupted(info)) => {
+                        break format!(
+                            "⚡ interrupted at call {}",
+                            info.into_payload().at_api_call
+                        );
+                    }
+
+                    // Error path: infrastructure retry. Only fires for non-LLM failures.
+                    Err(f) => {
+                        eprintln!("[driver] infrastructure error — {}", f.error);
+                        rung = innerloop::api_retry(f);
+                    }
+                }
+            };
+
+            println!("\n{outcome}");
+        }
+    }
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────────
