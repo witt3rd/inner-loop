@@ -8,7 +8,7 @@
 //! Streaming is a read-only side channel (the verb — HTTP I/O — remains on
 //! the arrow). The listener never drives a transition or touches the ladder.
 
-use rung_std::{ContentBlockDelta, ContentBlockStart, StreamEvent};
+use rung_std::llm::{ContentBlockDelta, ContentBlockStart, StreamEvent};
 use std::io::Write;
 use std::sync::Mutex;
 
@@ -69,7 +69,7 @@ impl CliStreamer {
     }
 }
 
-impl rung_std::StreamListener for CliStreamer {
+impl rung_std::llm::StreamListener for CliStreamer {
     fn on_event(&self, event: StreamEvent) {
         match event {
             StreamEvent::MessageStart { model, id } => {

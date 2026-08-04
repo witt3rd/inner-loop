@@ -1064,15 +1064,23 @@ dependencies = [
 [[package]]
 name = "rung"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung?rev=c4b93a8#c4b93a89b9dbbd7ffdf7b8dc1750762c22aebb1a"
+source = "git+https://github.com/witt3rd/rung?rev=a371aa5#a371aa5bc29096ca124de8e226c204a52532bc30"
 dependencies = [
  "rung-macro",
 ]
 
 [[package]]
+name = "rung-het"
+version = "0.1.0"
+source = "git+https://github.com/witt3rd/rung?rev=a371aa5#a371aa5bc29096ca124de8e226c204a52532bc30"
+dependencies = [
+ "rung",
+]
+
+[[package]]
 name = "rung-macro"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung?rev=c4b93a8#c4b93a89b9dbbd7ffdf7b8dc1750762c22aebb1a"
+source = "git+https://github.com/witt3rd/rung?rev=a371aa5#a371aa5bc29096ca124de8e226c204a52532bc30"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1082,10 +1090,11 @@ dependencies = [
 [[package]]
 name = "rung-std"
 version = "0.1.0"
-source = "git+https://github.com/witt3rd/rung?rev=c4b93a8#c4b93a89b9dbbd7ffdf7b8dc1750762c22aebb1a"
+source = "git+https://github.com/witt3rd/rung?rev=a371aa5#a371aa5bc29096ca124de8e226c204a52532bc30"
 dependencies = [
  "reqwest",
  "rung",
+ "rung-het",
  "serde",
  "serde_json",
 ]
