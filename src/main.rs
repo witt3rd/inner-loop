@@ -20,9 +20,10 @@
 //! RUNG_API_KEY=sk-... cargo run -p inner-loop
 //! ```
 //!
-//! Defaults to OmniRoute at `http://localhost:20128/v1` with `auto/best-fast`.
-//! Set `RUNG_API_URL`, `RUNG_MODEL`, `RUNG_MAX_TOKENS`, `RUNG_TIMEOUT_SECS` to
-//! override.
+//! Model and API key come from the orq-resolved config
+//! (`~/.config/inner-loop/config.yaml`); base URL defaults to OpenRouter
+//! (`https://openrouter.ai/api/v1`). Set `RUNG_API_URL`, `RUNG_MODEL`,
+//! `RUNG_MAX_TOKENS`, `RUNG_TIMEOUT_SECS` to override.
 
 use rung::ladder;
 use rung_std::{
@@ -166,20 +167,27 @@ fn config_from_env(call_id: String) -> LlmConfig {
             return cfg;
         }
     }
+    let saved = config::load_config();
     // API key: env var → config file → Doppler → fail
     let api_key = std::env::var("RUNG_API_KEY")
         .ok()
-        .or_else(|| config::load_config().and_then(|c| c.openrouter_api_key))
+        .or_else(|| saved.clone().and_then(|c| c.openrouter_api_key))
         .expect("RUNG_API_KEY must be set, or an openrouter_api_key present in config");
     let no_stream = std::env::var("RUNG_NO_STREAM").is_ok();
     // Model resolution order: env var → orq config file → default
     let model = std::env::var("RUNG_MODEL")
         .ok()
-        .or_else(|| config::load_config().map(|c| c.model.id))
-        .unwrap_or_else(|| "auto/best-fast".into());
+        .or_else(|| saved.as_ref().map(|c| c.model.id.clone()))
+        .unwrap_or_else(|| "openai/gpt-4o-mini".into());
+    // Structured output only when the resolved requirements asked for it.
+    let structured_outputs = saved
+        .map(|c| c.requirements.requires_structured)
+        .unwrap_or(false);
+    // Base URL points at OpenRouter to match the orq-resolved model IDs and
+    // the persisted openrouter_api_key. Override with RUNG_API_URL as needed.
     LlmConfig {
         base_url: std::env::var("RUNG_API_URL")
-            .unwrap_or_else(|_| "http://localhost:20128/v1".into()),
+            .unwrap_or_else(|_| "https://openrouter.ai/api/v1".into()),
         api_key,
         model,
         timeout_secs: std::env::var("RUNG_TIMEOUT_SECS")
@@ -192,6 +200,7 @@ fn config_from_env(call_id: String) -> LlmConfig {
             .unwrap_or(4096),
         temperature: None,
         reasoning_level: None,
+        structured_outputs,
         stream_listener: if no_stream {
             None
         } else {
@@ -218,6 +227,7 @@ fn set_test_config(port: u16) {
         max_tokens: 100,
         temperature: None,
         reasoning_level: None,
+        structured_outputs: false,
         stream_listener: None,
     };
     TEST_CONFIG.with(|tc| *tc.borrow_mut() = Some(cfg));
@@ -537,14 +547,14 @@ fn main() {
             let model = std::env::var("RUNG_MODEL")
                 .ok()
                 .or_else(|| config::load_config().map(|c| c.model.id))
-                .unwrap_or_else(|| "auto/best-fast".into());
+                .unwrap_or_else(|| "openai/gpt-4o-mini".into());
             let streaming = std::env::var("RUNG_NO_STREAM").is_err();
             println!();
             println!("  model:     {model}");
             println!(
                 "  url:       {}",
                 std::env::var("RUNG_API_URL")
-                    .unwrap_or_else(|_| "http://localhost:20128/v1 (default)".into())
+                    .unwrap_or_else(|_| "https://openrouter.ai/api/v1 (default)".into())
             );
             println!("  streaming: {streaming}");
             println!("  tools:     {}", tool_defs.len());
@@ -939,6 +949,7 @@ mod tests {
             max_tokens: 100,
             temperature: None,
             reasoning_level: None,
+            structured_outputs: false,
             stream_listener: None, // disable streaming for deterministic tests
         }
     }
