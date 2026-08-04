@@ -3,8 +3,8 @@ name = "inner-loop"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
-rung = { git = "https://github.com/witt3rd/rung", rev = "c4b93a8" }
-rung-std = { git = "https://github.com/witt3rd/rung", rev = "c4b93a8" }
+rung = { git = "https://github.com/witt3rd/rung", rev = "a371aa5" }
+rung-std = { git = "https://github.com/witt3rd/rung", rev = "a371aa5" }
 orq = { git = "https://github.com/witt3rd/orq" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
