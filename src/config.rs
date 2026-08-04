@@ -46,11 +46,15 @@ pub struct Requirements {
     pub provider: Option<String>,
 }
 
-/// The top-level config file — model + requirements.
+/// The top-level config file — model + requirements + API key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InnerLoopConfig {
     pub model: ModelSelection,
     pub requirements: Requirements,
+    /// OpenRouter API key, pulled from Doppler on first resolve and persisted.
+    /// Falls back to the RUNG_API_KEY env var at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openrouter_api_key: Option<String>,
 }
 
 // ─── Paths ─────────────────────────────────────────────────────────────────────
@@ -88,6 +92,35 @@ pub fn save_config(cfg: &InnerLoopConfig) -> Result<(), String> {
     let yaml = serde_yaml::to_string(cfg).map_err(|e| format!("serialization error: {e}"))?;
     std::fs::write(config_path(), yaml).map_err(|e| format!("write error: {e}"))?;
     Ok(())
+}
+
+// ─── API key from Doppler ──────────────────────────────────────────────────────
+
+/// Try to read the OpenRouter API key from Doppler.
+///
+/// Runs `doppler secrets -p animus -c dev_personal get OPENROUTER_API_KEY --plain`.
+/// Returns `None` if the command fails (Doppler not installed, not logged in,
+/// or the key is absent).
+fn read_openrouter_key_from_doppler() -> Option<String> {
+    let output = std::process::Command::new("doppler")
+        .args([
+            "secrets",
+            "-p",
+            "animus",
+            "-c",
+            "dev_personal",
+            "get",
+            "OPENROUTER_API_KEY",
+            "--plain",
+        ])
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let key = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if key.is_empty() { None } else { Some(key) }
+    } else {
+        None
+    }
 }
 
 // ─── Resolution ────────────────────────────────────────────────────────────────
@@ -129,9 +162,15 @@ pub fn resolve_and_save(requirements: RequirementsSpec) -> Result<ModelSelection
         provider: requirements.provider.clone(),
     };
 
+    // Preserve any existing API key, or try Doppler.
+    let api_key = load_config()
+        .and_then(|c| c.openrouter_api_key)
+        .or_else(read_openrouter_key_from_doppler);
+
     let cfg = InnerLoopConfig {
         model: selection.clone(),
         requirements: reqs,
+        openrouter_api_key: api_key,
     };
 
     save_config(&cfg)?;

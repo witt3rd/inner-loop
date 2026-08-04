@@ -1,4 +1,4 @@
-//! inner-loop — the Hermes agent loop modeled as a rung ladder.
+//! inner-loop — an agent loop modeled as a rung ladder.
 //!
 //! One agentic turn: the user sends a message, the model responds. If the model
 //! calls tools, the loop executes them (stub), appends the results, and iterates.
@@ -166,7 +166,11 @@ fn config_from_env(call_id: String) -> LlmConfig {
             return cfg;
         }
     }
-    let api_key = std::env::var("RUNG_API_KEY").expect("RUNG_API_KEY must be set");
+    // API key: env var → config file → Doppler → fail
+    let api_key = std::env::var("RUNG_API_KEY")
+        .ok()
+        .or_else(|| config::load_config().and_then(|c| c.openrouter_api_key))
+        .expect("RUNG_API_KEY must be set, or an openrouter_api_key present in config");
     let no_stream = std::env::var("RUNG_NO_STREAM").is_ok();
     // Model resolution order: env var → orq config file → default
     let model = std::env::var("RUNG_MODEL")
@@ -518,7 +522,7 @@ fn main() {
 
         cli::Command::Run { prompt } => {
             eprintln!("══════════════════════════════════════════════════════════");
-            eprintln!("  inner-loop — Hermes agent loop on rung + rung-std");
+            eprintln!("  inner-loop — agent loop on rung + rung-std");
             eprintln!("══════════════════════════════════════════════════════════");
 
             // Initialize the tool registry before anything else — tools must be

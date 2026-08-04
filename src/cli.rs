@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "inner-loop",
     version,
-    about = "Hermes agent loop on rung + rung-std",
+    about = "Agent loop on rung + rung-std",
     long_about = "A rung-ladder agent loop that delegates LLM calls to \
                   rung-std's LlmCall ladder. Uses orq for model selection."
 )]
